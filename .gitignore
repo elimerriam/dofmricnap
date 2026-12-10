@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+validation/out/
+*_work/
+.DS_Store
+
+# local working notes (not published)
+HANDOFF.md
+CLAUDE.md

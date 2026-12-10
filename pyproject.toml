@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dofmricnap"
+version = "0.1.0"
+description = "Pydra 1.0 pipeline: XNAT archive -> dcm2niix -> BIDS -> TOPUP + FLIRT -> one resampling per volume"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "CC0-1.0"                  # US Government Work: public domain (see LICENSE)
+license-files = ["LICENSE"]
+authors = [{ name = "Eli Merriam", email = "merriamep@nih.gov" }]
+keywords = ["fMRI", "BIDS", "TOPUP", "FSL", "motion correction", "distortion correction", "Pydra", "XNAT", "7T"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = [
+  # Pydra 1.0 is still in alpha and its API changes between alphas: keep this pin
+  # unless the code is checked against a newer release.
+  "pydra==1.0a13",
+  "fileformats>=0.22.2",
+  "nibabel>=5.2",
+  "numpy>=1.26",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+dcm2niix = ["dcm2niix"]
+
+[project.urls]
+Homepage = "https://github.com/elimerriam/dofmricnap"
+Repository = "https://github.com/elimerriam/dofmricnap"
+Issues = "https://github.com/elimerriam/dofmricnap/issues"
+
+[project.scripts]
+dofmricnap = "dofmricnap.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+dofmricnap = ["matlab/*.m"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "pydra: runs Pydra workflows (with fake FSL tools); needs pydra installed",
+  "fsl: runs real FSL on synthetic data (minutes); needs FSLDIR",
+  "spm: runs MATLAB + SPM Realign & Unwarp on synthetic data (minutes); needs MATLAB, SPM, FSLDIR, Pydra; only run when -m names spm",
+]

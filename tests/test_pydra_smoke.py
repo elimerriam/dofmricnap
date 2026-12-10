@@ -1,0 +1,181 @@
+"""Pydra wiring with stand-in FSL tools: CLI end to end, the parallel worker, caching.
+
+Needs Pydra (skipped without it). Seconds, no FSL needed.
+"""
+
+import json
+from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+import pytest
+
+pydra = pytest.importorskip("pydra")
+pytestmark = pytest.mark.pydra
+
+from dofmricnap import cli  # noqa: E402
+from dofmricnap.plan import PreprocConfig  # noqa: E402
+from synth import (  # noqa: E402
+    coarse_phantom, make_affine, make_bids_session, make_fake_xnat_archive, rigid, simulate_epi,
+)
+
+SHAPE, VOX = (16, 16, 8), (10.0, 10.0, 10.0)
+EPI = {"ScanningSequence": "EP", "SequenceName": "epfid2d1_16", "TotalReadoutTime": 0.05,
+       "RepetitionTime": 2.0, "ImageType": ["ORIGINAL", "PRIMARY", "M", "ND", "MOSAIC"],
+       "ConversionSoftwareVersion": "fake"}
+
+
+def _archive(tmp_path):
+    ph, aff, rng = coarse_phantom(), make_affine(SHAPE, VOX), np.random.default_rng(0)
+
+    def epi(n, sign, n_noise=0):
+        vols = [simulate_epi(ph, SHAPE, aff, rigid(0.3 * t), sign, 0.05, 1.0, rng) for t in range(n)]
+        vols += [rng.rayleigh(1.0, SHAPE) for _ in range(n_noise)]
+        return np.stack(vols, axis=3)
+
+    def s(sid, typ, desc, data, **meta):
+        return {"id": sid, "type": typ, "name": f"{sid}_{typ}", "data": data, "affine": aff,
+                "zooms": VOX, "meta": {"SeriesNumber": int(sid), "SeriesDescription": desc, **meta}}
+
+    series = [
+        s("1", "localizer", "localizer", epi(1, -1)[..., 0], ScanningSequence="GR",
+          SequenceName="*fl2d1", ImageType=["ORIGINAL", "PRIMARY", "M", "ND"]),
+        s("2", "bold", "cmrr_mbep2d_bold_synth_AP", epi(22, -1, 2), **EPI, PhaseEncodingDirection="j-"),
+        s("3", "bold", "cmrr_mbep2d_bold_synth_AP", epi(22, -1, 2), **EPI, PhaseEncodingDirection="j-"),
+        s("4", "cal", "cmrr_mbep2d_bold_PA_CAL", epi(3, +1, 2), **EPI, PhaseEncodingDirection="j"),
+    ]
+    return make_fake_xnat_archive(tmp_path / "session.tgz", series)
+
+
+def _calls(log):
+    return [json.loads(ln)[0] for ln in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_cli_run_end_to_end_and_cache(fake_fsl, tmp_path):
+    arc = _archive(tmp_path)
+    bids, work = tmp_path / "bids", tmp_path / "work"
+    argv = ["run", str(arc), "--subject", "01", "--session", "01", "--bids-dir", str(bids),
+            "--work-dir", str(work), "--worker", "debug"]
+    assert cli.main(argv) == 0
+    ses = bids / "sub-01" / "ses-01"
+    for r in ("01", "02"):
+        assert nib.load(ses / "func" / f"sub-01_ses-01_task-synth_run-{r}_bold.nii.gz").shape[3] == 22
+        assert nib.load(ses / "func" / f"sub-01_ses-01_task-synth_run-{r}_noRF.nii.gz").shape[3] == 2
+    assert nib.load(ses / "fmap" / "sub-01_ses-01_dir-PA_run-01_epi.nii.gz").shape[3] == 3
+    der = bids / "derivatives" / "dofmricnap" / "sub-01" / "ses-01"
+    plan = json.loads((der / "sub-01_ses-01_desc-plan.json").read_text())
+    assert plan["scheme"] == "reverse" and len(plan["runs"]) == 2
+    for r in ("01", "02"):
+        stem = der / "func" / f"sub-01_ses-01_task-synth_run-{r}"
+        img = nib.load(f"{stem}_desc-preproc_bold.nii.gz")
+        assert img.shape == SHAPE + (22,) and img.header.get_zooms()[3] == pytest.approx(2.0)
+        assert len(Path(f"{stem}_desc-motion_timeseries.tsv").read_text().splitlines()) == 23
+        assert len(list(Path(f"{stem}_desc-flirt_xfm").iterdir())) == 22
+    for f in ("desc-sdc_warp.nii.gz", "desc-premat_xfm.mat", "desc-postmat_xfm.mat"):
+        assert (der / "xfm" / f"sub-01_ses-01_{f}").exists()
+    assert (der / "sub-01_ses-01_desc-undistorted_boldref.nii.gz").exists()
+    assert (der / "topup" / "topup_datain.txt").exists()
+
+    # a second run finds everything in the cache: no tool is called again, whether the BIDS
+    # session is rebuilt from the archive (--overwrite-bids) or reused as it is
+    n_calls = len(_calls(fake_fsl))
+    assert cli.main(argv + ["--overwrite", "--overwrite-bids"]) == 0
+    assert cli.main(argv + ["--overwrite"]) == 0
+    assert len(_calls(fake_fsl)) == n_calls
+    # without --overwrite the existing derivatives are not replaced (checked before computing)
+    with pytest.raises(SystemExit, match="exists"):
+        cli.main(argv)
+
+    # motion correction only
+    argv2 = ["preprocess", "--bids-dir", str(bids), "--subject", "01", "--session", "01",
+             "--work-dir", str(work), "--worker", "debug", "--deriv-dir", str(tmp_path / "moco"),
+             "--no-sdc"]
+    assert cli.main(argv2) == 0
+    der2 = tmp_path / "moco" / "sub-01" / "ses-01"
+    assert json.loads((der2 / "sub-01_ses-01_desc-plan.json").read_text())["scheme"] == "none"
+    assert not (der2 / "xfm" / "sub-01_ses-01_desc-sdc_warp.nii.gz").exists()
+
+
+def test_ingest_dry_run_writes_nothing(fake_fsl, tmp_path, capsys):
+    arc = _archive(tmp_path)
+    bids = tmp_path / "bids"
+    assert cli.main(["ingest", str(arc), "--subject", "01", "--session", "01", "--bids-dir",
+                     str(bids), "--work-dir", str(tmp_path / "work"), "--worker", "debug",
+                     "--dry-run"]) == 0
+    assert not bids.exists()
+    out = capsys.readouterr().out
+    assert "func/sub-01_ses-01_task-synth_run-01_bold.nii.gz" in out and "localizer" in out
+
+
+def test_parallel_worker_pair_scheme(fake_fsl, tmp_path):
+    from dofmricnap.workflows import Preprocess, session_fingerprint
+
+    info = make_bids_session(tmp_path / "bids", coarse_phantom(), scheme="pair", shape=SHAPE, vox=VOX,
+                             n_vols=6, noise=1.0)
+    ses = info["session_dir"]
+    wf = Preprocess(session_dir=str(ses), subject="01", session="01",
+                    settings=PreprocConfig(reference_volumes=4).as_dict(),
+                    fingerprint=session_fingerprint(ses))
+    out = wf(cache_root=tmp_path / "cache", worker="cf", n_procs=2)
+    assert out.plan["scheme"] == "pair"
+    assert len(out.preproc_bold) == 1 and len(out.mats[0]) == 6 and len(out.premats[0]) == 6
+    assert nib.load(out.preproc_bold[0]).shape == SHAPE + (6,)
+    assert out.ref_to_topup is not None
+    names = sorted(Path(str(f)).name for f in out.topup_files)
+    assert names == sorted(["topup_imain.nii.gz", "topup_datain.txt", "topup_fieldcoef.nii.gz",
+                            "topup_movpar.txt", "topup_field.nii.gz", "topup_corrected.nii.gz",
+                            "topup.log", "topup_info.json"])
+
+
+def test_pe_correction_and_spm_unwarp_through_pydra(fake_fsl, fake_matlab, tmp_path, capsys):
+    """The motion options through the CLI and Pydra: the per-run phase-encode fit (on by
+    default since 2026-12-10, published next to each run), --no-pe-correction, and
+    --motion-correction spm_unwarp (one SPM task for all runs; stand-in MATLAB), which turns
+    the per-run fit off by itself; then the mrTools export of the latter."""
+    make_bids_session(tmp_path / "bids", coarse_phantom(), scheme="reverse", shape=SHAPE, vox=VOX,
+                      n_vols=6, noise=1.0)
+    bids, work = tmp_path / "bids", tmp_path / "work"
+    base = ["preprocess", "--bids-dir", str(bids), "--subject", "01", "--session", "01",
+            "--work-dir", str(work), "--worker", "debug"]
+    stem = "sub-01_ses-01_task-synth_run-01"
+
+    assert cli.main(base + ["--deriv-dir", str(tmp_path / "default")]) == 0      # no flag: on
+    assert "per-run phase-encode correction: on" in capsys.readouterr().out
+    func = tmp_path / "default" / "sub-01" / "ses-01" / "func"
+    report = json.loads((func / f"{stem}_desc-pecorr.json").read_text())
+    # fitted (and applied, or refused with a reason: on 10-mm voxels either may happen)
+    assert report["enabled"] and "applied" in report and (len(report.get("g", [])) == 3 or report["reason"])
+    assert (func / f"{stem}_desc-pecorr_xfm.mat").exists()
+    meta = json.loads((func / f"{stem}_desc-preproc_bold.json").read_text())
+    assert meta["MotionCorrection"] == "flirt" and meta["PhaseEncodeCorrection"]
+    assert len(list((func / f"{stem}_desc-flirt_xfm").iterdir())) == 6
+    # --pe-correction says the same as the default: the same tasks, found in the cache
+    n_calls = len(_calls(fake_fsl))
+    assert cli.main(base + ["--deriv-dir", str(tmp_path / "pe"), "--pe-correction"]) == 0
+    assert len(_calls(fake_fsl)) == n_calls
+
+    assert cli.main(base + ["--deriv-dir", str(tmp_path / "off"), "--no-pe-correction"]) == 0
+    assert "per-run phase-encode correction: off" in capsys.readouterr().out
+    func0 = tmp_path / "off" / "sub-01" / "ses-01" / "func"
+    assert not (func0 / f"{stem}_desc-pecorr_xfm.mat").exists()
+    assert json.loads((func0 / f"{stem}_desc-preproc_bold.json").read_text())["PhaseEncodeCorrection"] is None
+
+    matlab, spm_dir = fake_matlab
+    cfg = tmp_path / "spm.yaml"
+    cfg.write_text(f"preprocess:\n  matlab: {matlab}\n  spm_dir: {spm_dir}\n")
+    assert cli.main(base + ["--deriv-dir", str(tmp_path / "spm"), "--motion-correction",
+                            "spm_unwarp", "--config", str(cfg)]) == 0
+    assert "per-run phase-encode correction: off" in capsys.readouterr().out
+    der = tmp_path / "spm" / "sub-01" / "ses-01"
+    assert not (der / "func" / f"{stem}_desc-pecorr_xfm.mat").exists()
+    assert len(list((der / "func" / f"{stem}_desc-spm_xfm").iterdir())) == 6
+    assert not (der / "func" / f"{stem}_desc-flirt_xfm").exists()
+    for f in ("unwarp_ds.mat", "vdm5_reference.nii", "spm_unwarp_config.json", "mats_final.txt"):
+        assert (der / "spm" / f).exists(), f
+    meta = json.loads((der / "func" / f"{stem}_desc-preproc_bold.json").read_text())
+    assert meta["MotionCorrection"] == "spm_unwarp" and "SPM Realign & Unwarp" in meta["Description"]
+    img = nib.load(der / "func" / f"{stem}_desc-preproc_bold.nii.gz")
+    assert img.shape == SHAPE + (6,) and np.isfinite(np.asarray(img.dataobj)).all()
+    assert cli.main(["mrtools", "--bids-dir", str(bids), "--subject", "01", "--session", "01",
+                     "--deriv-dir", str(tmp_path / "spm"), "--out", str(tmp_path / "mrt")]) == 0
+    assert len(list((tmp_path / "mrt" / "Raw" / "TSeries").glob("*.mat"))) == 1

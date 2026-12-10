@@ -1,0 +1,80 @@
+# dofmricnap example configuration: every value shown is the default, so using this file
+# unchanged gives the same result as no file. Edit what you need, then:
+#   dofmricnap run ... --config config/example.yaml
+
+ingest:
+  dataset_name: "dofmricnap BIDS dataset"
+  # EPI series with at least this many volumes become BOLD runs; shorter ones become
+  # field-map EPIs (fmap/..._dir-XX_epi).
+  min_bold_volumes: 20
+  # Regexes (case-insensitive) that make an EPI series a field-map EPI whatever its length,
+  # e.g. ["topup", "SpinEchoFieldMap"]. Empty by default: names collide with task names
+  # (a 'wedge_reverse' retinotopy run is BOLD), and length alone usually suffices.
+  fmap_hints: []
+  # Non-EPI series matching these are left out (functional localizers are EPI and kept).
+  skip: ["localizer", "scout", "aahead", "survey"]
+  # Trailing RF-off noise volumes: a trailing volume whose 99th intensity percentile is
+  # below noise_ratio x that of the brightest volume is split off into _noRF.nii.gz.
+  noise_ratio: 0.3
+  max_noise_volumes: 4
+  # Map series descriptions (regex) to BIDS task labels (letters/digits only). Example,
+  # uncomment and edit:
+  # tasks:
+  #   "(?i)retino": retinotopy
+  #   "(?i)mt.?loc": mtloc
+  tasks: {}
+  # Task label for BOLD runs no 'tasks' rule matched (same as --task on the command line);
+  # null: guessed from the series description ('task' when it names none)
+  default_task: null
+  # An EPI series shorter than this fraction of a series with the same name and phase
+  # encoding is an aborted run (a false start, re-acquired) and is left out
+  aborted_fraction: 0.5
+  # Override single series by SeriesNumber (see the conversion table). Example:
+  # series:
+  #   12: skip
+  #   14: {role: bold, task: rest}
+  series: {}
+
+preprocess:
+  reference_run: null        # substring of a BOLD file name; default: the first run
+  reference_method: mean     # mean | middle | sbref
+  reference_volumes: 50      # 'mean': this many volumes around the middle, aligned, averaged
+  sdc: true                  # TOPUP distortion correction (false = motion correction only)
+  fmap: null                 # substring selecting the reverse-PE scan when there are several
+  topup_max_volumes: 3       # volumes per field-map scan given to TOPUP
+  topup_config: auto         # auto: b02b0_7T.cnf for 7T data (MagneticFieldStrength >= 6.5 in
+                             # the BOLD sidecar; FSL >= 6.0.6), else the fastest stock config
+                             # the grid allows (b02b0_4/_2/_1.cnf); or a file name or path.
+                             # Odd grids are padded to the config's subsampling and cropped back
+  topup_threads: 0           # 0 = automatic: up to 8 threads when topup has --nthr
+  flirt_cost: corratio       # cost for the per-volume motion estimation
+  flirt_search: false        # false: -nosearch (volumes start from identity)
+  link_cost: corratio        # reference -> same-polarity field-map EPI (pair scheme)
+  interpolation: bspline5    # the single final resampling: bspline5 (5th-order B-spline, keeps the
+                             # most fine detail; dofmricnap's own) | spline (FSL's cubic B-spline)
+                             # | trilinear | sinc | nn
+  jacobian_modulation: true  # multiply by TOPUP's Jacobian: undoes the distortion's signal
+                             # pile-up/stretch (a constant gain per voxel: percent signal
+                             # change is unaffected; intensities match the anatomy better)
+  keep_warps: false          # keep every volume's combined warp (~3 x 4 bytes per voxel each)
+  motion_correction: flirt   # flirt | spm_unwarp (SPM Realign & Unwarp of all runs as one
+                             # series, TOPUP's field as its static field; needs MATLAB + SPM)
+  pe_correction: auto        # per run, the phase-encode stretch/shears (and the rigid part
+                             # FLIRT took from them) relative to the reference, in every
+                             # volume's single transformation. auto (default since
+                             # 2026-12-10): on with motion_correction flirt and a BOLD
+                             # reference (mean, middle); off with spm_unwarp or an SBRef
+                             # reference. true / false force it (true + spm_unwarp: refused)
+  pe_correction_volumes: 21  # volumes in the middle of each run averaged for that fit
+  matlab: null               # spm_unwarp: the matlab executable (default: PATH, then
+                             # /Applications/MATLAB_R20*.app)
+  spm_dir: null              # spm_unwarp: the SPM folder (default: ~/proj/spm*, ~/Documents/
+                             # MATLAB/spm*, one with MEX files for this machine, newest release)
+  spm_options: null          # spm_unwarp: changes to SPM26's defaults, e.g.
+                             # {unwarp: {fot: [4, 5, 6], noi: 5}, write: {mask: 0}}; groups
+                             # realign (quality, sep, fwhm, interp, wrap), unwarp (basfcn,
+                             # regorder, lambda, fot, sot, fwhm, rem, noi, expround), write
+                             # (mask, wrap); the writing degree follows interpolation
+  readout_tolerance: 0.01    # relative difference tolerated in distortion per Hz of field
+                             # (echo spacing x PE lines x voxel size along PE)
+  assume_equal_readout: false
