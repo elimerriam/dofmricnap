@@ -58,3 +58,32 @@ def test_true_flirt_matrix_maps_head_points():
     v_i = np.linalg.inv(aff) @ pose_i @ q                       # its voxel position in volume i
     v_r = np.linalg.inv(aff) @ pose_r @ q                       # ... and in the reference
     assert np.allclose(m @ (s @ v_i), s @ v_r)
+
+
+def test_phantoms_with_only_g_and_field_still_work():
+    """test_fsl_pecorr and test_spm_synthetic simulate with phantom-like objects that have only
+    g and field (no field_at): the simulator must use their field (a regression of 2026-12-12
+    that only the FSL test run showed)."""
+    ph, aff = Phantom(), make_affine(SHAPE, VOX)
+
+    class Plain:                                  # as test_fsl_pecorr's _Shimmed
+        def g(self, q):
+            return ph.g(q)
+
+        def field(self, q):
+            return ph.field(q) + 0.05 * q[..., 0]
+
+    pose = rigid(1.0, 0.0, 0.0, 2.0, 0.0, 0.0)
+    sim = simulate_epi(Plain(), SHAPE, aff, pose, -1, 0.05, noise=0.0)
+    assert sim.shape == SHAPE and np.isfinite(sim).all()
+    f = truth_field(Plain(), SHAPE, aff, pose)
+    assert np.allclose(f - truth_field(ph, SHAPE, aff, pose), truth_field(_Linear(), SHAPE, aff, pose))
+    # and a Phantom with pose-dependent bumps changes its field with pitch only through field_at
+    bumpy = Phantom(pose_bumps=[(6.0, 0.0, (0.0, 0.0, 0.0), 10.0)])
+    assert np.allclose(truth_field(bumpy, SHAPE, aff, np.eye(4)), truth_field(ph, SHAPE, aff, np.eye(4)))
+    assert not np.allclose(truth_field(bumpy, SHAPE, aff, pose), truth_field(ph, SHAPE, aff, pose))
+
+
+class _Linear:
+    def field(self, q):
+        return 0.05 * q[..., 0]

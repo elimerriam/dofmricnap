@@ -119,12 +119,20 @@ def truth_image(ph: Phantom, shape, affine, pose) -> np.ndarray:
     return ph.g(p @ inv[:3, :3].T + inv[:3, 3])
 
 
+def _field_at(ph, q: np.ndarray, pose) -> np.ndarray:
+    """The phantom's field with the head at ``pose``: ``field_at`` where the phantom models a
+    change with head orientation (Phantom), else ``field`` -- test_fsl_pecorr and
+    test_spm_synthetic duck-type a phantom with ``g`` and ``field`` only."""
+    f = getattr(ph, "field_at", None)
+    return f(q, pose) if f is not None else ph.field(q)
+
+
 def truth_field(ph: Phantom, shape, affine, pose) -> np.ndarray:
     """The field (Hz) with the head at ``pose``, sampled at the voxel centres."""
     i, j, k = np.meshgrid(*[np.arange(n) for n in shape[:3]], indexing="ij")
     p = _world(affine, i, j, k)
     inv = np.linalg.inv(pose)
-    return ph.field_at(p @ inv[:3, :3].T + inv[:3, 3], pose)
+    return _field_at(ph, p @ inv[:3, :3].T + inv[:3, 3], pose)
 
 
 def simulate_epi(ph: Phantom, shape, affine, pose, pe_sign: int, readout: float,
@@ -138,7 +146,7 @@ def simulate_epi(ph: Phantom, shape, affine, pose, pe_sign: int, readout: float,
     p = _world(affine, np.broadcast_to(ia[..., None], big), np.broadcast_to(jf, big),
                np.broadcast_to(kc[..., None], big))
     q = p @ inv[:3, :3].T + inv[:3, 3]
-    jobs = jf + pe_sign * readout * ph.field_at(q, pose)          # (nx, nz, nf), increasing in jf
+    jobs = jf + pe_sign * readout * _field_at(ph, q, pose)          # (nx, nz, nf), increasing in jf
     djo = np.gradient(jobs, jf, axis=2)
     if djo.min() <= 0.02:
         raise ValueError(f"the field folds the image over (d(position)/dj down to {djo.min():.3f}); "
