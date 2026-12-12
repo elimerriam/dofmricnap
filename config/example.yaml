@@ -41,6 +41,16 @@ preprocess:
   reference_volumes: 50      # 'mean': this many volumes around the middle, aligned, averaged
   sdc: true                  # TOPUP distortion correction (false = motion correction only)
   fmap: null                 # substring selecting the reverse-PE scan when there are several
+  sdc_fields: one            # one: one TOPUP field for the session, from the field-map scan
+                             # nearest the reference run | nearest: one field per field-map
+                             # scan (a field group each), every run corrected with the field of
+                             # its nearest scan (its sidecar's B0FieldSource, if set), moved
+                             # into the session reference's head position by a rigid link.
+                             # 'dofmricnap fields' measures first whether the scans' fields
+                             # differ. Needs sdc, motion_correction flirt, no fmap, and a mean
+                             # or middle reference
+  group_link_cost: normcorr  # sdc_fields nearest: FLIRT cost of the link from each group's
+                             # undistorted reference to the session's (6 dof)
   topup_max_volumes: 3       # volumes per field-map scan given to TOPUP
   topup_config: auto         # auto: b02b0_7T.cnf for 7T data (MagneticFieldStrength >= 6.5 in
                              # the BOLD sidecar; FSL >= 6.0.6), else the fastest stock config

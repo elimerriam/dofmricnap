@@ -16,7 +16,7 @@ import numpy as np
 from .niftiutil import image_info, pe_world_vector, same_grid
 
 __all__ = ["PlanError", "PreprocConfig", "plan_session", "readout_time", "PLAN_KEYS", "INTERPOLATIONS",
-           "MOTION_CORRECTIONS"]
+           "MOTION_CORRECTIONS", "SDC_FIELDS"]
 
 # the final resampling: bspline5 = a 5th-order B-spline (dofmricnap's own, bspline.py; the
 # default since 2026-12-08); the others are FSL applywarp's
@@ -26,6 +26,11 @@ INTERPOLATIONS = ("bspline5", "spline", "trilinear", "sinc", "nn")
 # the motion step: FLIRT per volume + one combined warp (default), or SPM Realign & Unwarp
 # (spm.py, since 2026-12-09)
 MOTION_CORRECTIONS = ("flirt", "spm_unwarp")
+
+# TOPUP fields: 'one' for the whole session (the field-map scan nearest the reference run; the
+# default), or 'nearest': one field per field-map scan, every run corrected with the field of
+# its nearest scan (field groups, since 2026-12-12; notes/design.md section 10)
+SDC_FIELDS = ("one", "nearest")
 
 
 class PlanError(ValueError):
@@ -63,6 +68,11 @@ class PreprocConfig:
                                           # the change itself) or an SBRef reference (another
                                           # contrast than the runs' means it is fitted to)
     pe_correction_volumes: int = 21       # volumes in that block
+    sdc_fields: str = "one"               # one: one TOPUP field for the session | nearest: one
+                                          # field per field-map scan, each run corrected with
+                                          # the field of its nearest scan (field groups)
+    group_link_cost: str = "normcorr"     # sdc_fields nearest: FLIRT cost of the rigid link from
+                                          # each group's undistorted reference to the session's
     matlab: str | None = None             # spm_unwarp: MATLAB executable (default: found)
     spm_dir: str | None = None            # spm_unwarp: SPM folder (default: found)
     spm_options: dict | None = None       # spm_unwarp: {'realign'|'unwarp'|'write': {...}}
@@ -91,6 +101,16 @@ class PreprocConfig:
                              "models the distortion's changes itself)")
         if int(cfg.pe_correction_volumes) < 1:
             raise ValueError("pe_correction_volumes must be at least 1")
+        if cfg.sdc_fields not in SDC_FIELDS:
+            raise ValueError(f"sdc_fields must be one of {', '.join(SDC_FIELDS)}")
+        if cfg.sdc_fields == "nearest":
+            why = ("it needs distortion correction (sdc: true)" if not cfg.sdc else
+                   "SPM's Unwarp uses one static field for all runs" if cfg.motion_correction != "flirt"
+                   else "the 'fmap' setting picks one scan for the whole session" if cfg.fmap else
+                   "each group's reference is a mean of its own BOLD volumes, not an SBRef"
+                   if cfg.reference_method == "sbref" else None)
+            if why:
+                raise ValueError(f"sdc_fields: nearest cannot be used here: {why}")
         if cfg.motion_correction == "spm_unwarp":
             from .spm import SpmError, spm_options        # validates the options and the kernel
             try:
@@ -107,7 +127,7 @@ class PreprocConfig:
 
 # settings that change the plan itself (the rest only change later steps)
 PLAN_KEYS = ("reference_run", "sdc", "fmap", "readout_tolerance", "assume_equal_readout",
-             "motion_correction", "pe_correction")
+             "motion_correction", "pe_correction", "sdc_fields")
 
 
 def readout_time(meta: dict, shape=None) -> float | None:
@@ -161,6 +181,7 @@ def _entry(path: Path) -> dict:
         "tr": float(tr) if tr else None,
         "intended_for": meta.get("IntendedFor") or [],
         "b0_identifier": meta.get("B0FieldIdentifier"),
+        "_b0_source": meta.get("B0FieldSource"),          # read by the field groups only
         "_info": info,
     }
 
@@ -284,7 +305,7 @@ def plan_session(session_dir: str, subject: str, session: str, cfg: PreprocConfi
                         "runs' desc-pecorr.json (by default pe_correction is off with an SBRef)")
 
     scheme, topup = "none", None
-    if cfg.sdc:
+    if cfg.sdc and cfg.sdc_fields != "nearest":       # one field (with field groups: below)
         all_fmaps = [_entry(p) for p in sorted((ses / "fmap").glob(prefix + "*_epi.nii*"))]
         intended = [f for f in all_fmaps if any(str(x).endswith(ref["name"]) for x in f["intended_for"])]
         fmaps = intended or all_fmaps
@@ -370,17 +391,214 @@ def plan_session(session_dir: str, subject: str, session: str, cfg: PreprocConfi
             "opposite": _public(opp),
         }
 
-    return {
+    groups = run_group = None
+    if cfg.sdc and cfg.sdc_fields == "nearest":
+        all_fmaps = [_entry(p) for p in sorted((ses / "fmap").glob(prefix + "*_epi.nii*"))]
+        groups, run_group = _field_groups(all_fmaps, bolds, ref, v_ref, cfg, warnings, ses)
+        session_group = next(g for g in groups if g["session"])
+        scheme, topup = session_group["scheme"], session_group["topup"]
+    runs = [_public(r) | {"same_grid_as_reference": same_grid(r["_info"], ref["_info"])} for r in bolds]
+    if groups is not None:
+        for r, g in zip(runs, run_group):
+            r["field_group"] = g
+
+    plan = {
         "subject": subject,
         "session": session,
         "session_dir": str(ses.resolve()),
         "scheme": scheme,
-        "runs": [_public(r) | {"same_grid_as_reference": same_grid(r["_info"], ref["_info"])} for r in bolds],
+        "runs": runs,
         "reference": _public(ref),
         "sbref": sbref_path,
         "topup": topup,
         "warnings": warnings,
     }
+    if groups is not None:
+        plan["field_groups"] = groups
+    return plan
+
+
+def _alnum(text) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
+
+
+def _ids(value) -> set:
+    """B0FieldIdentifier / B0FieldSource values (BIDS allows a string or a list of strings)."""
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, (list, tuple)):
+        return {v for v in value if isinstance(v, str) and v}
+    return set()
+
+
+def _field_groups(fmaps: list, bolds: list, ref: dict, v_ref, cfg: PreprocConfig,
+                  warnings: list, ses: Path | None = None) -> tuple[list[dict], list[int]]:
+    """sdc_fields 'nearest': one TOPUP field per usable field-map scan of the opposite polarity,
+    and every BOLD run assigned to one of them -- the scan its sidecar's B0FieldSource names,
+    else among the scans whose IntendedFor lists it (when that singles some out), else among
+    all, the nearest in acquisition order (series numbers, from the scan of opposite polarity;
+    a tie goes to the earlier scan).
+
+    A scan is paired (pair scheme) only with a same-polarity scan of its grid and contrast that
+    belongs to it: the same B0FieldIdentifier when both have one, else no BOLD run acquired in
+    between; each same-polarity scan serves one pair. Otherwise it is used alone (reverse
+    scheme) if it is on the BOLD grid with the BOLD's contrast. (A partner from another part of
+    the session would mix two head positions in one TOPUP.)
+
+    The reference run's group is the session's: its field is made with the motion reference
+    itself, as the single field is. Every other group's reference is its run nearest to the
+    scan, on a tie the one after it (TOPUP pairs the scan with that run's reference image).
+
+    Returns the groups (in acquisition order of their scans) and each run's group index."""
+    same, opposite = [], []
+    for f in fmaps:
+        if f["pe_dir"] is None:
+            warnings.append(f"{f['name']}: no PhaseEncodingDirection; ignored")
+            continue
+        d = float(pe_world_vector(f["pe_dir"], f["_info"].affine) @ v_ref)
+        if d > 0.99:
+            same.append(f)
+        elif d < -0.99:
+            opposite.append(f)
+        else:
+            warnings.append(f"{f['name']}: phase-encoded along another axis; ignored")
+    if not opposite:
+        raise PlanError(
+            "no field-map EPI with the phase-encoding polarity opposite to the BOLD runs"
+            + (f" in {ses / 'fmap'}" if ses is not None else "")
+            + "; TOPUP needs one (preprocess with --no-sdc to run motion correction only)")
+
+    def order(e):
+        return (e["series_number"] if e["series_number"] is not None else 10**6, e["name"])
+
+    def run_between(a, b) -> bool:
+        """A BOLD run was acquired between two scans (or their order is unknown)."""
+        if a["series_number"] is None or b["series_number"] is None:
+            return True
+        lo, hi = sorted((a["series_number"], b["series_number"]))
+        return any(r["series_number"] is not None and lo < r["series_number"] < hi for r in bolds)
+
+    def belongs(s, o) -> bool:
+        if _ids(s["b0_identifier"]) and _ids(o["b0_identifier"]):
+            return bool(_ids(s["b0_identifier"]) & _ids(o["b0_identifier"]))
+        return not run_between(s, o)
+
+    sources, taken = [], set()
+    for o in sorted(opposite, key=order):
+        partners = [s for s in same if s["name"] not in taken and same_grid(s["_info"], o["_info"])
+                    and _same_contrast(s, o) and belongs(s, o)]
+        s = min(partners, key=lambda p: (_distance(p, o), p["name"])) if partners else None
+        if s is not None and not _same_displacement(ref, s, cfg.readout_tolerance):
+            warnings.append(f"{o['name']}: its same-polarity partner {s['name']} is distorted "
+                            "differently from the BOLD, so it is not paired with it")
+            s = None
+        if s is not None:
+            taken.add(s["name"])
+            sources.append({"scheme": "pair", "same": s, "opposite": o})
+        elif same_grid(o["_info"], ref["_info"]) and _same_contrast(o, ref):
+            sources.append({"scheme": "reverse", "same": None, "opposite": o})
+        else:
+            warnings.append(f"{o['name']}: no same-polarity partner of its own, and not on the BOLD "
+                            "grid with the BOLD's contrast; not used for a field")
+    if not sources:
+        raise PlanError("sdc_fields nearest: no usable field-map scan (see the notes above)"
+                        if warnings else "sdc_fields nearest: no usable field-map scan")
+
+    def scans(src):
+        return [x for x in (src["opposite"], src["same"]) if x is not None]
+
+    def dist(src, r):
+        return _distance(src["opposite"], r)
+
+    def source_ids(src) -> set:
+        own = _ids(src["opposite"]["b0_identifier"])
+        if not own and src["same"] is not None:
+            own = _ids(src["same"]["b0_identifier"])
+        return own
+
+    if len(sources) > 1:
+        lacking = [e["name"] for e in bolds + [src["opposite"] for src in sources]
+                   if e["series_number"] is None]
+        if lacking:
+            raise PlanError("sdc_fields nearest orders the scans in time by their SeriesNumber, "
+                            f"which the sidecars of {lacking} lack")
+
+    assigned, rules = [], []
+    for r in bolds:
+        cands, rule = [], "nearest"
+        wanted = _ids(r["_b0_source"])
+        if wanted:
+            cands = [k for k, src in enumerate(sources) if source_ids(src) & wanted]
+            rule = "B0FieldSource"
+        if not cands:
+            listed = [k for k, src in enumerate(sources)
+                      if any(str(p).endswith(r["name"]) for x in scans(src) for p in x["intended_for"])]
+            if listed and len(listed) < len(sources):
+                cands, rule = listed, "IntendedFor"
+        if not cands:
+            cands, rule = list(range(len(sources))), "nearest"
+        assigned.append(min(cands, key=lambda k: (dist(sources[k], r), k)))
+        rules.append(rule)
+
+    session_k = assigned[bolds.index(ref)]
+    used = sorted(set(assigned))
+    for k, src in enumerate(sources):
+        if k not in used:
+            warnings.append(f"{src['opposite']['name']}: no run is nearest to it; not used for a field")
+    picked, labels = [], set()
+    for n, k in enumerate(used):
+        src = sources[k]
+        members = [r for r, a in zip(bolds, assigned) if a == k]
+        if k == session_k:
+            gref = ref
+        else:
+            o = src["opposite"]
+            eligible = members if src["scheme"] == "pair" else [
+                r for r in members if same_grid(r["_info"], o["_info"]) and _same_contrast(o, r)]
+            if not eligible:
+                raise PlanError(f"{o['name']}: none of its runs ({', '.join(r['name'] for r in members)}) "
+                                "is on its grid with its contrast, so TOPUP cannot pair it with a "
+                                "BOLD reference (sdc_fields one uses a single field instead)")
+            # TOPUP pairs the scan with this run's reference image, so it should share the scan's
+            # head pose: the nearest run, and on a tie the one after the scan (a scan acquired
+            # after a break measures the field for the runs that follow it)
+            gref = min(eligible, key=lambda r: (dist(src, r), -(r["series_number"] or 0), r["name"]))
+        label = _alnum(min(source_ids(src))) if source_ids(src) else ""
+        fallback = n + 1
+        while not label or label in labels:          # a unique label, also against identifiers
+            label = f"fmap{fallback:02d}"
+            fallback += 1
+        labels.add(label)
+        picked.append((k, src, gref, members, label))
+
+    needed = [x for _, src, gref, _, _ in picked for x in [gref, *scans(src)]]
+    if any(x["readout"] is None for x in needed):
+        if not cfg.assume_equal_readout:
+            missing = sorted({x["name"] for x in needed if x["readout"] is None})
+            raise PlanError(f"no TotalReadoutTime/EffectiveEchoSpacing in the sidecars of {missing}; "
+                            "set assume_equal_readout: true if all scans share one readout")
+        for x in needed:
+            x["readout"] = 0.05
+        note = ("readout times unknown: 0.05 s assumed for every scan (the field in Hz is then not "
+                "in physical units; the correction is unaffected)")
+        if note not in warnings:
+            warnings.append(note)
+
+    groups = [{
+        "label": label,
+        "scheme": src["scheme"],
+        "topup": {"same": None if src["same"] is None else _public(src["same"]),
+                  "opposite": _public(src["opposite"])},
+        "reference": _public(gref),
+        "runs": [r["name"] for r in members],
+        "assigned_by": {r["name"]: rule for r, a, rule in zip(bolds, assigned, rules) if a == k},
+        "session": k == session_k,
+    } for k, src, gref, members, label in picked]
+    index = {k: n for n, (k, *_rest) in enumerate(picked)}
+    if len(groups) == 1:
+        warnings.append(f"sdc_fields nearest: every run is nearest to {groups[0]['topup']['opposite']['name']}, "
+                        "so the session has one field (as with sdc_fields one)")
+    return groups, [index[a] for a in assigned]
 
 
 def _public(e: dict) -> dict:

@@ -35,8 +35,10 @@ acquired, both as 1-based MATLAB (column, row, slice) coordinates. With FLIRT's 
 
 The transforms describe the head motion: rigid, unless pe_correction added each run's
 phase-encode stretch/shears and the rigid part found with them (pecorr.py: M_i becomes
-F^-1 M_i, as in the data). TOPUP's distortion correction is applied in the same resampling but
-is not a matrix.
+F^-1 M_i, as in the data). With field groups (sdc_fields nearest) M_i goes to the run's group
+reference and the group's rigid link L_g follows (L_g F^-1 M_i), so every run's transforms are
+relative to the session reference. TOPUP's distortion correction is applied in the same
+resampling but is not a matrix.
 """
 
 from __future__ import annotations
@@ -395,7 +397,16 @@ def export_session(bids_dir, subject: str, session: str, out_dir, deriv_dir=None
         # pe_correction: the run's F^-1 joined every volume's premat (F^-1 @ M_i): so too here
         pe_file = dses / "func" / f"{stem}_desc-pecorr_xfm.mat"
         pe = fslxfm.read_mat(pe_file) if pe_file.exists() else np.eye(4)
-        transforms = [mrtools_transform(pe @ fslxfm.read_mat(m), s_ref, s_vol) for m in mats]
+        # field groups (sdc_fields nearest): M_i goes to the run's group reference, and the
+        # group's rigid link L_g takes it to the session reference (L_g @ F^-1 @ M_i)
+        link = np.eye(4)
+        if meta.get("FieldGroup"):
+            link_file = dses / "xfm" / f"{prefix}_fmapid-{meta['FieldGroup']}_desc-link_xfm.mat"
+            if not link_file.exists():
+                raise ExportError(f"{link_file} does not exist (field group {meta['FieldGroup']}'s "
+                                  "link to the session reference)")
+            link = fslxfm.read_mat(link_file)
+        transforms = [mrtools_transform(link @ pe @ fslxfm.read_mat(m), s_ref, s_vol) for m in mats]
         tr = meta.get("RepetitionTime") or run.get("tr")
         bids_name = f"{stem}_desc-preproc_bold"
         it = _Item("Raw/TSeries", preproc, series_name(f"func/{run['name']}", raw, bids_name),
@@ -490,7 +501,10 @@ def export_session(bids_dir, subject: str, session: str, out_dir, deriv_dir=None
             if first.get("MotionCorrection") == "spm_unwarp" else
             "FSL FLIRT, 6 dof"
             + (f", cost {first['FlirtCost']}" if first.get("FlirtCost") else "")
-            + ", every volume to one session reference"
+            + (", every volume to the reference of its field group (one TOPUP field per "
+               "field-map scan), the group linked rigidly to the session reference"
+               if any(it.run["meta"].get("FieldGroup") for it in runs) else
+               ", every volume to one session reference")
             + ("; plus each run's phase-encode stretch/shears (pecorr, in the transforms)"
                if (first.get("PhaseEncodeCorrection") or {}).get("applied") else "")),
         "motionReference": f"{ref_text} {plan['reference']['name']}"

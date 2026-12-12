@@ -146,8 +146,9 @@ def MotionReference(bold: File, sbref: File | None, method: str, n_volumes: int,
 
 
 @python.define(outputs=["imain", "datain", "same_index", "field_strength"])
-def PrepareTopup(plan: dict, reference: File, max_volumes: int) -> tuple[File, File, int, float | None]:
-    r = _steps.prepare_topup(plan, reference, max_volumes)
+def PrepareTopup(plan: dict, reference: File, max_volumes: int,
+                 subset: str = "first") -> tuple[File, File, int, float | None]:
+    r = _steps.prepare_topup(plan, reference, max_volumes, subset)
     return r["imain"], r["datain"], r["same_index"], r["field_strength"]
 
 
@@ -235,8 +236,8 @@ def MergeRun(volumes: list[File], bold: File) -> tuple[File, File]:
 
 
 @python.define(outputs=["tsv"])
-def MotionTable(mats: list[File], reference: File) -> File:
-    return _steps.motion_tsv(mats, reference, "motion.tsv")
+def MotionTable(mats: list[File], reference: File, link: File | None = None) -> File:
+    return _steps.motion_tsv(mats, reference, "motion.tsv", link=link)
 
 
 @workflow.define(outputs={"preproc_bold": File, "mean_bold": File, "motion_tsv": File,
@@ -245,17 +246,24 @@ def MotionTable(mats: list[File], reference: File) -> File:
 def ProcessRun(bold: File, reference: File, premat_base: File, postmat: File,
                warp: File | None, cost: str, search: bool, interp: str, keep_warps: bool,
                jacobian: File | None = None, pe_dir: str | None = None,
-               pe_correction: bool = False, pe_volumes: int = 21):
+               pe_correction: bool = False, pe_volumes: int = 21,
+               target: File | None = None, link: File | None = None):
     """Split, FLIRT every volume to the reference, (fit the run's phase-encode correction,)
-    resample every volume once, merge. ``pe_correction`` is a value here (constructor time)."""
+    resample every volume once, merge. ``pe_correction`` is a value here (constructor time).
+
+    With field groups (sdc_fields nearest), ``target`` is the reference of the run's group --
+    what its volumes are registered to and its phase-encode correction fitted against -- while
+    the output stays on ``reference``'s grid (the session's), and ``link`` (the group -> the
+    session reference) joins the motion table. Without them (None) nothing changes."""
+    tgt = reference if target is None else target
     split = workflow.add(SplitRun(bold=bold))
     reg = workflow.add(
-        FlirtVolume(reference=reference, cost=cost, search=search)
+        FlirtVolume(reference=tgt, cost=cost, search=search)
         .split(volume=split.volumes)
         .combine("volume")
     )
     if pe_correction:
-        pe = workflow.add(PeCorrection(volumes=split.volumes, mats=reg.mat, reference=reference,
+        pe = workflow.add(PeCorrection(volumes=split.volumes, mats=reg.mat, reference=tgt,
                                        pe_dir=pe_dir, n_volumes=pe_volumes))
     else:
         pe = workflow.add(NoPeCorrection())
@@ -267,7 +275,7 @@ def ProcessRun(bold: File, reference: File, premat_base: File, postmat: File,
         .combine("volume")
     )
     merge = workflow.add(MergeRun(volumes=res.corrected, bold=bold))
-    motion = workflow.add(MotionTable(mats=reg.mat, reference=reference))
+    motion = workflow.add(MotionTable(mats=reg.mat, reference=reference, link=link))
     return merge.preproc, merge.mean, motion.tsv, reg.mat, res.premat, pe.mat, pe.report
 
 
@@ -359,6 +367,320 @@ def Preprocess(session_dir: str, subject: str, session: str, settings: dict, fin
     return (plan.plan, ref.reference, link.premat_base, link.postmat, link.warp, link.sdc_warp,
             link.reference_undistorted, link.jacobian, link.field_hz, link.ref_to_topup,
             link.topup_files, *per_run)
+
+
+# =========================================================================== field groups
+
+
+@python.define(outputs=["groups", "ref_bolds", "session_index"])
+def FieldGroupInputs(plan: dict) -> tuple[list[dict], list[File], int]:
+    """The plan's field groups (sdc_fields nearest), each group's reference run, and which
+    group is the session's (the reference run's)."""
+    groups = plan.get("field_groups")
+    if not groups:
+        raise ValueError("the plan has no field groups (sdc_fields: nearest)")
+    return ([dict(g) for g in groups], [g["reference"]["path"] for g in groups],
+            next(i for i, g in enumerate(groups) if g["session"]))
+
+
+@workflow.define(outputs={"reference": File, "premat_base": File, "postmat": File, "warp": File,
+                          "sdc_warp": File, "reference_undistorted": File, "jacobian": File,
+                          "field_hz": File, "ref_to_topup": File | None,
+                          "topup_files": list[File], "topup_jacobians": list[File],
+                          "same_index": int})
+def GroupField(group: dict, ref_bold: File, method: str, n_volumes: int, cost: str,
+               max_volumes: int, topup_config: str, topup_threads: int, link_cost: str,
+               jacobian_modulation: bool, interp: str):
+    """One field group's motion reference, TOPUP and link, made as Preprocess makes the
+    session's: the reference from the group's reference run, TOPUP with the group's field-map
+    scan(s). For the session's group these are the single-field pipeline's own steps. (Its
+    outputs must not hold one file twice: Pydra would rename the copy 'x.nii (1).gz'.)"""
+    ref = workflow.add(MotionReference(bold=ref_bold, sbref=None, method=method,
+                                       n_volumes=n_volumes, cost=cost))
+    tin = workflow.add(PrepareTopup(plan=group, reference=ref.reference, max_volumes=max_volumes))
+    tp = workflow.add(Topup(imain=tin.imain, datain=tin.datain, config=topup_config,
+                            threads=topup_threads, field_strength=tin.field_strength))
+    link = workflow.add(LinkReference(
+        reference=ref.reference, plan=group, imain=tin.imain, datain=tin.datain,
+        same_index=tin.same_index, warps=tp.warps, rbms=tp.rbms, jacobians=tp.jacobians,
+        field=tp.field, fieldcoef=tp.fieldcoef, movpar=tp.movpar, corrected=tp.corrected,
+        log=tp.log, info=tp.info, cost=link_cost, jacobian_modulation=jacobian_modulation,
+        interp=interp))
+    return (ref.reference, link.premat_base, link.postmat, link.warp, link.sdc_warp,
+            link.reference_undistorted, link.jacobian, link.field_hz, link.ref_to_topup,
+            link.topup_files, tp.jacobians, tin.same_index)
+
+
+@python.define(outputs=["postmats", "jacobians", "fields", "links", "in_session", "summary"])
+def GroupLinks(groups: list[dict], references: list[File], premat_bases: list[File],
+               postmats: list[File], warps: list[File], undistorted: list[File],
+               link_jacobians: list[File], link_fields: list[File],
+               topup_jacobians: list[list[File]], topup_files: list[list[File]],
+               same_indices: list[int], cost: str = "normcorr", jacobian_modulation: bool = False,
+               interp: str = "bspline5") -> tuple[list[File], list[File], list[File], list[File],
+                                                  list[File], File]:
+    """Each group's rigid link to the session reference, its postmat Q_g and its maps on the
+    session grid (steps.group_links)."""
+    fields = [_steps.topup_field_of(tf) for tf in topup_files]
+    r = _steps.group_links(groups, references, premat_bases, postmats, warps, undistorted,
+                           link_jacobians, link_fields, topup_jacobians, fields,
+                           same_indices, cost, jacobian_modulation, interp)
+    return (r["postmats"], r["jacobians"], r["fields"], r["links"], r["in_session"],
+            r["summary_file"])
+
+
+@python.define(outputs=["files"])
+def StageGroupFiles(files: list[File | None], groups: list[dict], role: str) -> list[File | None]:
+    """One file per group under a unique name, fmapid-<label>_<role> (steps.stage_files)."""
+    return _steps.stage_files(files, [_steps.group_file_name(g["label"], role, f or "x")
+                                      for g, f in zip(groups, files)])
+
+
+@python.define(outputs=["files"])
+def StageGroupFileLists(files: list[list[File]], groups: list[dict]) -> list[list[File]]:
+    """Each group's list of files under unique names, fmapid-<label>_<name>."""
+    out = []
+    for g, fs in zip(groups, files):
+        out.append(_steps.stage_files(fs, [f"fmapid-{g['label']}_{Path(os.fspath(f)).name}"
+                                           for f in fs]))
+    return out
+
+
+@python.define(outputs=["reference", "premat_base", "postmat", "warp", "sdc_warp",
+                        "reference_undistorted", "jacobian", "field_hz", "ref_to_topup",
+                        "topup_files"])
+def SessionGroupFiles(index: int, references: list[File], premat_bases: list[File],
+                      postmats: list[File], warps: list[File], sdc_warps: list[File],
+                      undistorted: list[File], jacobians: list[File], fields: list[File],
+                      ref_to_topups: list[File | None], topup_files: list[list[File]]) -> tuple[
+                          File, File, File, File, File, File, File, File, File | None, list[File]]:
+    """The session's field group's files: the session-level outputs, as with one field."""
+    i = int(index)
+    return (references[i], premat_bases[i], postmats[i], warps[i], sdc_warps[i], undistorted[i],
+            jacobians[i], fields[i], ref_to_topups[i], topup_files[i])
+
+
+@python.define(outputs=["targets", "premat_bases", "postmats", "warps", "jacobians", "links"])
+def RunGroupInputs(plan: dict, references: list[File], premat_bases: list[File],
+                   postmats: list[File], warps: list[File], jacobians: list[File],
+                   links: list[File]) -> tuple[list[File], list[File], list[File], list[File],
+                                               list[File], list[File]]:
+    """Every run's group files, in the plan's run order (for the split over runs)."""
+    idx = [int(r["field_group"]) for r in plan["runs"]]
+
+    def pick(xs):
+        return [xs[i] for i in idx]
+
+    return (pick(references), pick(premat_bases), pick(postmats), pick(warps), pick(jacobians),
+            pick(links))
+
+
+def _plan_settings(s) -> dict:
+    return {k: getattr(s, k) for k in _plan.PLAN_KEYS} | {"reference_method": s.reference_method}
+
+
+def _field_groups_nodes(s, plan):
+    """The nodes common to PreprocessFieldGroups and FieldMaps: the groups, each group's
+    reference + TOPUP + link (split over groups), the links to the session reference, and the
+    session group's files."""
+    gi = workflow.add(FieldGroupInputs(plan=plan.plan))
+    gf = workflow.add(
+        GroupField(method=s.reference_method, n_volumes=s.reference_volumes, cost=s.flirt_cost,
+                   max_volumes=s.topup_max_volumes, topup_config=s.topup_config,
+                   topup_threads=s.topup_threads, link_cost=s.link_cost,
+                   jacobian_modulation=s.jacobian_modulation, interp=s.interpolation)
+        .split(("group", "ref_bold"), group=gi.groups, ref_bold=gi.ref_bolds)
+        .combine("group")
+    )
+    gl = workflow.add(GroupLinks(
+        groups=gi.groups, references=gf.reference, premat_bases=gf.premat_base,
+        postmats=gf.postmat, warps=gf.warp, undistorted=gf.reference_undistorted,
+        link_jacobians=gf.jacobian, link_fields=gf.field_hz, topup_jacobians=gf.topup_jacobians,
+        topup_files=gf.topup_files, same_indices=gf.same_index, cost=s.group_link_cost,
+        jacobian_modulation=s.jacobian_modulation, interp=s.interpolation))
+    sess = workflow.add(SessionGroupFiles(
+        index=gi.session_index, references=gf.reference, premat_bases=gf.premat_base,
+        postmats=gf.postmat, warps=gf.warp, sdc_warps=gf.sdc_warp,
+        undistorted=gf.reference_undistorted, jacobians=gf.jacobian, fields=gf.field_hz,
+        ref_to_topups=gf.ref_to_topup, topup_files=gf.topup_files))
+    return gi, gf, gl, sess
+
+
+def _check_field_groups_settings(s) -> None:
+    if not (s.sdc and s.sdc_fields == "nearest" and s.motion_correction == "flirt"):
+        raise ValueError("field groups need sdc, sdc_fields: nearest and motion_correction: flirt")
+
+
+@workflow.define(outputs={
+    "plan": dict, "reference": File,
+    "premat_base": File, "postmat": File, "warp": File | None, "sdc_warp": File | None,
+    "reference_undistorted": File | None, "jacobian": File | None, "field_hz": File | None,
+    "ref_to_topup": File | None, "topup_files": list[File],
+    "preproc_bold": list[File], "mean_bold": list[File], "motion_tsv": list[File],
+    "mats": list[list[File]], "premats": list[list[File]],
+    "pecorr_mats": list[File], "pecorr_reports": list[File], "spm_files": list[File],
+    "group_references": list[File], "group_premats": list[File], "group_postmats": list[File],
+    "group_warps": list[File], "group_links": list[File], "group_jacobians": list[File],
+    "group_fields": list[File], "group_in_session": list[File],
+    "group_ref_to_topup": list[File | None], "group_topup_files": list[list[File]],
+    "group_summary": File,
+})
+def PreprocessFieldGroups(session_dir: str, subject: str, session: str, settings: dict,
+                          fingerprint: str):
+    """Preprocess with sdc_fields nearest: one TOPUP field per field group (one per field-map
+    scan). Every run is registered to its group's reference, corrected with its group's field,
+    and moved by the group's rigid link into the session reference's head position: still one
+    combined warp and one interpolation per volume (notes/design.md section 10). The outputs
+    are Preprocess's (the session-level ones from the reference run's group) plus each group's
+    files. With one group the numbers are the single-field pipeline's."""
+    s = _plan.PreprocConfig.from_dict(settings)
+    _check_field_groups_settings(s)
+    plan = workflow.add(PlanSession(session_dir=session_dir, subject=subject, session=session,
+                                    settings=_plan_settings(s), fingerprint=fingerprint))
+    gi, gf, gl, sess = _field_groups_nodes(s, plan)
+    ri = workflow.add(RunGroupInputs(plan=plan.plan, references=gf.reference,
+                                     premat_bases=gf.premat_base, postmats=gl.postmats,
+                                     warps=gf.warp, jacobians=gl.jacobians, links=gl.links))
+    process = ProcessRun(reference=sess.reference, cost=s.flirt_cost, search=s.flirt_search,
+                         interp=s.interpolation, keep_warps=s.keep_warps,
+                         pe_correction=s.pe_correction, pe_volumes=s.pe_correction_volumes)
+    split = dict(bold=plan.bold_files, pe_dir=plan.pe_dirs, target=ri.targets,
+                 premat_base=ri.premat_bases, postmat=ri.postmats, warp=ri.warps, link=ri.links)
+    if s.jacobian_modulation:
+        split["jacobian"] = ri.jacobians
+    runs = workflow.add(process.split(tuple(split), **split))
+    no_spm = workflow.add(NoFiles())
+
+    def stage(files, role):
+        return workflow.add(StageGroupFiles(files=files, groups=gi.groups, role=role),
+                            name=f"stage_{role}").files
+
+    topup_lists = workflow.add(StageGroupFileLists(files=gf.topup_files, groups=gi.groups))
+    return (plan.plan, sess.reference, sess.premat_base, sess.postmat, sess.warp, sess.sdc_warp,
+            sess.reference_undistorted, sess.jacobian, sess.field_hz, sess.ref_to_topup,
+            sess.topup_files, runs.preproc_bold, runs.mean_bold, runs.motion_tsv, runs.mats,
+            runs.premats, runs.pecorr_mat, runs.pecorr_report, no_spm.files,
+            stage(gf.reference, "reference"), stage(gf.premat_base, "premat"),
+            stage(gl.postmats, "postmat"), stage(gf.warp, "topupk_warp"), stage(gl.links, "link"),
+            stage(gl.jacobians, "sdc_jacobian"), stage(gl.fields, "fieldmap"),
+            stage(gl.in_session, "undistorted"), stage(gf.ref_to_topup, "reftotopup"),
+            topup_lists.files, gl.summary)
+
+
+# --------------------------------------------------------------------------- dofmricnap fields
+
+
+@python.define(outputs=["mean_a", "mean_b"])
+def HalfMeans(images: list[File]) -> tuple[File, File]:
+    return _steps.half_means(images)
+
+
+@python.define(outputs=["out"])
+def ResampleOnto(image: File, reference: File, matrix: File,
+                 out_file: str = "resampled.nii.gz") -> File:
+    return _steps.resample_onto(image, reference, matrix, out_file)
+
+
+@python.define(outputs=["half_a", "half_b"])
+def NoHalves() -> tuple[File | None, File | None]:
+    return None, None
+
+
+@python.define(outputs=["out"])
+def ExtractVolume(image: File, index: int) -> File:
+    return _steps.extract_volumes(image, index, 1, f"volume_{int(index):04d}.nii.gz")
+
+
+@python.define(outputs=["out"])
+def ComposeMats(first: File, then: File) -> File:
+    """The FLIRT matrix of ``first`` followed by ``then``."""
+    return _steps.compose_mats(first, then, "composed.mat")
+
+
+@workflow.define(outputs={"half_a": File | None, "half_b": File | None})
+def HalfFields(group: dict, ref_bold: File, postmat: File, session_reference: File, method: str,
+               n_volumes: int, cost: str, max_volumes: int, topup_config: str,
+               topup_threads: int):
+    """Two independent estimates of one group's field (its split-half noise): TOPUP on the
+    even and on the odd field-map volumes, each moved onto the session grid like the full field.
+    Reverse scheme: each half is paired with the even or odd half of the reference's aligned
+    volumes (all in the reference's position, so both halves are in the full field's frame).
+    Pair scheme: TOPUP's frame is its first same-polarity volume -- 0 for the even half, 1 for
+    the odd one -- so the odd half is first moved into volume 0's frame (FLIRT of volume 1 to
+    volume 0: the same scan, the same distortion). ``group`` is a value here (constructor time)."""
+    if _steps.split_half_reason(group, method, n_volumes):
+        none = workflow.add(NoHalves())
+        return none.half_a, none.half_b
+    if group["scheme"] == "reverse":
+        vols = workflow.add(ReferenceVolumes(bold=ref_bold, method=method, n_volumes=n_volumes))
+        reg = workflow.add(                   # the motion reference's own FLIRTs (cached)
+            FlirtResample(reference=vols.target, cost=cost)
+            .split(volume=vols.volumes)
+            .combine("volume")
+        )
+        halves = workflow.add(HalfMeans(images=reg.resampled))
+        refs, mats = (halves.mean_a, halves.mean_b), (postmat, postmat)
+    else:
+        same = group["topup"]["same"]["path"]
+        v0 = workflow.add(ExtractVolume(image=same, index=0), name="same_volume_0")
+        v1 = workflow.add(ExtractVolume(image=same, index=1), name="same_volume_1")
+        odd_to_even = workflow.add(FlirtVolume(volume=v1.out, reference=v0.out, cost="normcorr"),
+                                   name="odd_to_even")
+        odd = workflow.add(ComposeMats(first=odd_to_even.mat, then=postmat))
+        refs, mats = (ref_bold, ref_bold), (postmat, odd.out)    # the pair ignores the reference
+    fields = []
+    for subset, href, mat in zip(("even", "odd"), refs, mats):
+        tin = workflow.add(PrepareTopup(plan=group, reference=href, max_volumes=max_volumes,
+                                        subset=subset), name=f"prepare_topup_{subset}")
+        tp = workflow.add(Topup(imain=tin.imain, datain=tin.datain, config=topup_config,
+                                threads=topup_threads, field_strength=tin.field_strength),
+                          name=f"topup_{subset}")
+        fields.append(workflow.add(ResampleOnto(image=tp.field, reference=session_reference,
+                                                matrix=mat, out_file=f"field_{subset}.nii.gz"),
+                                   name=f"field_{subset}"))
+    return fields[0].out, fields[1].out
+
+
+@python.define(outputs=["half_a", "half_b"])
+def NoHalfLists(groups: list[dict]) -> tuple[list[File | None], list[File | None]]:
+    return [None] * len(groups), [None] * len(groups)
+
+
+@workflow.define(outputs={"plan": dict, "session_undistorted": File, "in_session": list[File],
+                          "fields": list[File], "links": list[File], "summary": File,
+                          "half_a": list[File | None], "half_b": list[File | None]})
+def FieldMaps(session_dir: str, subject: str, session: str, settings: dict, fingerprint: str,
+              split_half: bool = True):
+    """The maps of the field comparison (dofmricnap fields; analysed by fieldcheck.py outside
+    Pydra): every field group's TOPUP field moved into the session reference's head position
+    and onto its grid (the same steps, so the same cache entries, as PreprocessFieldGroups),
+    and, with ``split_half``, two independent half-data estimates of each. The per-group files
+    are returned under unique names (StageGroupFiles)."""
+    s = _plan.PreprocConfig.from_dict(settings)
+    _check_field_groups_settings(s)
+    plan = workflow.add(PlanSession(session_dir=session_dir, subject=subject, session=session,
+                                    settings=_plan_settings(s), fingerprint=fingerprint))
+    gi, gf, gl, sess = _field_groups_nodes(s, plan)
+    if split_half:
+        hf = workflow.add(
+            HalfFields(session_reference=sess.reference, method=s.reference_method,
+                       n_volumes=s.reference_volumes, cost=s.flirt_cost,
+                       max_volumes=s.topup_max_volumes, topup_config=s.topup_config,
+                       topup_threads=s.topup_threads)
+            .split(("group", "ref_bold", "postmat"), group=gi.groups, ref_bold=gi.ref_bolds,
+                   postmat=gl.postmats)
+            .combine("group")
+        )
+    else:
+        hf = workflow.add(NoHalfLists(groups=gi.groups))
+
+    def stage(files, role):
+        return workflow.add(StageGroupFiles(files=files, groups=gi.groups, role=role),
+                            name=f"stage_{role}").files
+
+    return (plan.plan, sess.reference_undistorted, stage(gl.in_session, "undistorted"),
+            stage(gl.fields, "fieldmap"), stage(gl.links, "link"), gl.summary,
+            stage(hf.half_a, "fieldmap_even"), stage(hf.half_b, "fieldmap_odd"))
 
 
 def session_fingerprint(session_dir: str | os.PathLike) -> str:

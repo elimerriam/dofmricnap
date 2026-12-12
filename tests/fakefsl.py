@@ -145,7 +145,10 @@ def topup(args):
     like = nib.Nifti1Image(np.zeros(shape3, np.float32), img.affine)
     _save(np.zeros(shape3), like, o["out"] + "_fieldcoef")
     np.savetxt(o["out"] + "_movpar.txt", np.zeros((n, 6)), fmt="%.6f")
-    _save(np.zeros(shape3), like, o["fout"])
+    # a smooth field that is nowhere 0 (0 marks "outside the map" in the field comparison);
+    # the warps stay zero, so the stand-in changes no image geometry
+    i = np.arange(shape3[0], dtype=np.float32)[:, None, None]
+    _save(np.broadcast_to(1.0 + 0.1 * i, shape3), like, o["fout"])
     nib.save(img, _ext(o["iout"]))
     for k in range(1, n + 1):
         _save(np.zeros(shape3 + (3,)), like, f"{o['dfout']}_{k:02d}")

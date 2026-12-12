@@ -743,3 +743,32 @@ def test_export_with_pe_correction_and_spm_matrices(tmp_path):
         for i in range(NV):
             want = mt.mrtools_transform(pe @ read_mat(xdir / f"MAT_{i:04d}"), s_ref, s_vol)
             assert np.allclose(t[0, i], want, atol=1e-6)
+
+
+def test_export_composes_the_field_group_link(tmp_path):
+    """sdc_fields nearest: a run's FLIRT matrices go to its field group's reference, and the
+    group's rigid link (published per group) takes them to the session reference."""
+    loadmat = _loadmat()
+    tree = make_tree(tmp_path)
+    func, xfm = tree["dses"] / "func", tree["dses"] / "xfm"
+    stem2 = f"{PRE}_task-oriTask_run-02"
+    meta_file = func / f"{stem2}_desc-preproc_bold.json"
+    meta = json.loads(meta_file.read_text())
+    meta_file.write_text(json.dumps(dict(meta, FieldGroup="ses01pepolar02")))
+    link = rigid(0.4, -0.3, 0.2, 0.8, -0.5, 0.3)
+    xfm.mkdir(parents=True, exist_ok=True)
+    write_mat(xfm / f"{PRE}_fmapid-ses01pepolar02_desc-link_xfm.mat", link)
+    _export(tree, tmp_path / "s")
+    from dofmricnap.fslxfm import read_mat
+    s_ref = mt.fsl_scale(nib.load(str(tree["dses"] / f"{PRE}_desc-distorted_boldref.nii.gz")))
+    for run, lk in ((1, np.eye(4)), (2, link)):
+        stem = f"{PRE}_task-oriTask_run-{run:02d}"
+        name = f"{SERIES[run]:03d}_Run{run:02d}_1p8mm_MB2_iPAT3_TR1p5_198.mat"
+        t = loadmat(tmp_path / "s" / "Raw" / "TSeries" / name)["transforms"]
+        s_vol = mt.fsl_scale(nib.load(str(tree["ses"] / "func" / f"{stem}_bold.nii.gz")))
+        for i in range(NV):
+            m = read_mat(func / f"{stem}_desc-flirt_xfm" / f"MAT_{i:04d}")
+            assert np.allclose(t[0, i], mt.mrtools_transform(lk @ m, s_ref, s_vol), atol=1e-6)
+    (xfm / f"{PRE}_fmapid-ses01pepolar02_desc-link_xfm.mat").unlink()
+    with pytest.raises(mt.ExportError, match="link"):
+        _export(tree, tmp_path / "s2")

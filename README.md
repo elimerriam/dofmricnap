@@ -59,6 +59,7 @@ dofmricnap run ~/Downloads/SESSION.tgz --subject 001 --session 01 --bids-dir ~/d
 - `--no-sdc` runs motion correction only.
 - A per-run correction of the distortion's change between runs is on by default; `--no-pe-correction` turns it off (see below).
 - `--motion-correction spm_unwarp` uses SPM Realign & Unwarp instead of FLIRT (see below).
+- `--sdc-fields nearest` uses one TOPUP field per field-map scan, for sessions with several (see below).
 - `--worker debug` runs one task at a time (easier debugging); the default runs in parallel on `--n-procs` processes (default: CPUs - 2).
 - `--config my.yaml` changes any setting. `config/example.yaml` lists them all with their defaults: task labels, per-series overrides, the motion reference, interpolation, TOPUP configuration, and more.
 
@@ -70,6 +71,26 @@ TOPUP measures the field once, with the head where it was for the reference; whe
 - `--motion-correction spm_unwarp` runs SPM's Realign & Unwarp (MATLAB and SPM needed; `dofmricnap doctor` shows what it finds) on all runs as one series, realigned to dofmricnap's motion reference, with TOPUP's field as Unwarp's static field map. Unwarp models how the distortion changes with pitch and roll, volume by volume. The outputs have the same names, grid and head position as the FLIRT path's; SPM's own files go to `spm/`. SPM's mask zeroes, in every volume, the voxels some volume of the session does not cover (`write: {mask: 0}` in `spm_options` turns it off). It needs about twice the uncompressed size of all runs in free disk space while it runs (about 20 GB for 16 runs of 120x120x52x198; half of it in MATLAB's temporary folder while SPM estimates), and took about an hour for such a session.
 
 To compare settings on your own task, preprocess the session into separate folders (`--deriv-dir`) and analyse each.
+
+### Several field-map scans
+
+A session can have a blip-reverse (field-map) scan at the start, in the middle and at the end. By default dofmricnap uses one of them, the one nearest the reference run, for the whole session; with `reference_run` next to the middle scan, every run is at most half a session from the measured field. Two commands use all of them.
+
+**Do the scans measure different fields?**
+
+```
+dofmricnap fields --bids-dir ~/data/bids --subject 001 --session 01 --out ~/data/fields_001
+```
+
+This runs TOPUP on every scan (paired, as usual, with a reference image made from the run nearest to it), moves each field into the motion reference's head position with a rigid registration between the undistorted references, and compares every pair of fields as displacement along the phase-encode axis. Two parts of a difference are already handled and are removed first: a constant shift (a change of the scanner's frequency, which motion correction absorbs) and a linear stretch and shears along phase encode (which pe_correction fits). What is left, the local difference, is what only a field of its own can correct. It is reported as RMS and 95th percentile for the brain and its posterior, middle and anterior thirds (and an ROI with `--roi mask.nii.gz` on the motion reference's grid), next to two things that would make fields differ without a real change: TOPUP's own noise (each field is estimated twice more from independent halves of the data: two extra TOPUPs per scan; `--no-split-half` skips them) and a small error of the rigid registration between the groups (what 0.05 mm would add, from the fields' gradients; it matters only where the field is steep). `fields_report.txt` says how to read the numbers; `maps/` holds the displacement, difference, local-difference and split-half maps and each group's reference corrected into the session's position, for viewing. Nothing else is written.
+
+**One field per scan.** `--sdc-fields nearest` (setting `sdc_fields: nearest`) makes a field group of every scan of the polarity opposite to the BOLD (with its same-polarity partner if it has one of its own: the same `B0FieldIdentifier`, or acquired next to it). Each run is assigned to the scan named by its sidecar's `B0FieldSource` (dofmricnap's ingest sets it to the nearest scan), else to the scans its `IntendedFor` lists, else to the scan nearest in acquisition order (series numbers; a tie goes to the earlier scan). For every group:
+
+- its reference is made like the motion reference: for the reference run's group from the reference run itself, for the others from their run nearest to the scan (on a tie the run after it); TOPUP pairs it with the scan;
+- the group's runs are registered to that reference (images that carry the same distortion), corrected with the group's field and its Jacobian, and moved by one rigid link, from the group's undistorted reference to the session's, into the session reference's head position;
+- pe_correction fits each run relative to its group's reference.
+
+Every volume still gets one combined warp and one interpolation, and the outputs have the same grid, head position and names. A session with one scan gives the same results as without the option, and the reference run's group is processed as the single field would be when its scan is the one the single field picks. `fields` and `preprocess --sdc-fields nearest` share their TOPUP runs through the cache. It cannot be combined with `spm_unwarp` (one static field for all runs), with the `fmap` setting, or with an SBRef reference. Whether it helps your task is best judged as for the other options: preprocess both ways into separate folders and compare.
 
 The work folder (default `<bids-dir>_work`) holds Pydra's cache. A re-run reuses everything whose inputs did not change; changing dofmricnap's code or the FSL version starts a fresh cache folder. After a successful run the work folder can be deleted: the published files are independent of it.
 
@@ -118,13 +139,16 @@ Then, in MATLAB, `cd` to the new folder and run `mrInit` as usual.
     sub-001_ses-01_desc-plan.json                        every choice the pipeline made
 ```
 
+With `--sdc-fields nearest` and more than one field-map scan, each field group adds its files under `fmapid-<label>` (the scan's `B0FieldIdentifier`): `*_fmapid-<label>_desc-distorted_boldref.nii.gz` (the group's reference), `..._desc-undistorted_boldref.nii.gz` (corrected into the session reference's position, for QC), `..._desc-topup_fieldmap.nii.gz` and `..._desc-sdc_jacobian.nii.gz` (on the session's grid), `xfm/*_fmapid-<label>_desc-{premat,postmat,link}_xfm.mat` and `..._desc-topupk_warp.nii.gz`, `topup/fmapid-<label>/`, and `*_desc-fieldgroups.json` (each group's scans, runs and head pose). Each run's `desc-preproc_bold.json` names its group (`FieldGroup`); its FLIRT matrices go to the group's reference, and its motion table includes the group's link, so it is relative to the session reference like every run's.
+
 Volume *i*'s single transformation is `convertwarp --premat=P_i --warp1=W --postmat=Q`, with:
 
 - `P_i = premat · MAT_i` (FSL's convention: the motion matrix is applied first), or `premat · F^-1 · MAT_i` with pe_correction (F^-1 = `desc-pecorr_xfm.mat`);
 - `Q = postmat`;
-- `W = xfm/*_desc-topupk_warp.nii.gz`.
+- `W = xfm/*_desc-topupk_warp.nii.gz`;
+- with field groups, the premat, postmat (which includes the group's link) and warp of the run's group (`xfm/*_fmapid-<label>_desc-...`).
 
-So every output volume can be reproduced from the published files. With the Jacobian modulation (the default), the result is then multiplied by `*_desc-sdc_jacobian.nii.gz` (with pe_correction also by det F, the run's constant volume change). With spm_unwarp the outputs are SPM's (its `mats_final.txt` and `unwarp_ds.mat` in `spm/`), multiplied by the same Jacobian.
+So every output volume can be reproduced from the published files. With the Jacobian modulation (the default), the result is then multiplied by `*_desc-sdc_jacobian.nii.gz` (the run's group's, with field groups; with pe_correction also by det F, the run's constant volume change). With spm_unwarp the outputs are SPM's (its `mats_final.txt` and `unwarp_ds.mat` in `spm/`), multiplied by the same Jacobian.
 
 ## Tests
 
@@ -150,14 +174,15 @@ runs mrTools' readers, `warpAffine3` with the exported transforms, and `mrInit`/
 ```
 python -m pytest -m spm -s
 ```
-Real MATLAB + SPM Realign & Unwarp on synthetic data (minutes; these tests run only when `-m` names `spm`): TOPUP's field must be applied with the right sign and unit, SPM's matrices must be the true motion, and a field that changes with head pitch must be followed (`validation/out/spm_synthetic.json`, `spm_turning_field.json`). `python -m pytest -m fsl -s` includes the pe_correction check (`validation/out/fsl_pecorr.json`).
+Real MATLAB + SPM Realign & Unwarp on synthetic data (minutes; these tests run only when `-m` names `spm`): TOPUP's field must be applied with the right sign and unit, SPM's matrices must be the true motion, and a field that changes with head pitch must be followed (`validation/out/spm_synthetic.json`, `spm_turning_field.json`). `python -m pytest -m fsl -s` includes the pe_correction check (`validation/out/fsl_pecorr.json`) and the field groups on a session whose field changes with head pitch between two blip-reverse scans: `fields` must find the change above TOPUP's noise, and `--sdc-fields nearest` must correct the runs near the second scan better than one field does (`validation/out/fsl_fieldmaps.json`).
 
 ## Limits
 
-- One TOPUP field per session, estimated from the reverse-PE scan nearest the reference run.
+- One TOPUP field per session by default, estimated from the reverse-PE scan nearest the reference run; `--sdc-fields nearest` uses one per scan, each moved rigidly with the head of its group's runs.
 - All runs must be phase-encoded like the reference run.
 - Only the first echo of multi-echo data is processed.
-- TOPUP's field is measured once and moves rigidly with the head; its change with head orientation is corrected by pe_correction (default: one affine change along phase encode per run) or by spm_unwarp (SPM's model, volume by volume). Local changes near the sinuses and the change in intensity are not corrected.
+- TOPUP's field moves rigidly with the head; its change with head orientation is corrected by pe_correction (default: one affine change along phase encode per run), by field groups (one measured field per scan) or by spm_unwarp (SPM's model, volume by volume). Local changes near the sinuses between scans and the change in intensity are not corrected.
+- TOPUP assumes one field in all its inputs: a field-map scan and the reference image it is paired with should share a head position (with field groups, the run nearest the scan).
 - spm_unwarp needs phase encoding along the image's second axis and every run stored like the reference run.
 
 ## License

@@ -584,8 +584,9 @@ def build_session(
 
     # A group of two opposite-polarity scans estimates a field by itself. A group of one scan
     # (a lone reverse-PE scan) needs a BOLD run of the opposite polarity: the nearest such
-    # run (lowest echo first) also gets the group's B0FieldIdentifier. Every BOLD run gets
-    # B0FieldSource = the nearest group that can be estimated for it.
+    # run (lowest echo first; between two equally near runs the one after the scan, as
+    # plan.py pairs it with sdc_fields nearest) also gets the group's B0FieldIdentifier. Every
+    # BOLD run gets B0FieldSource = the nearest group that can be estimated for it.
     members: dict[str, list[int]] = {}
     for sn, gid in sorted(groups.items()):
         members.setdefault(gid, []).append(sn)
@@ -595,7 +596,7 @@ def build_session(
             continue
         fm = fmap_by_series[members[gid][0]]
         cands = sorted((abs(b.series.series_number - fm.series.series_number),
-                        b.series.echo_number or 0, b.series.series_number, i)
+                        b.series.echo_number or 0, -b.series.series_number, i)
                        for i, b in enumerate(bold_decisions) if _polarity(b, fm) == -1)
         if cands:
             contributes.setdefault(id(bold_decisions[cands[0][3]]), []).append(gid)

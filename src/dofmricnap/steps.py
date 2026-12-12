@@ -223,13 +223,28 @@ def _resolve_config(name: str) -> str:
     return name  # topup looks in $FSLDIR/etc/flirtsch itself
 
 
-def prepare_topup(plan: dict, reference, max_volumes: int = 3) -> dict:
+def _topup_indices(n_vols: int, max_volumes: int, subset: str) -> list[int]:
+    """The volumes of a field-map scan given to TOPUP: the first ``max_volumes`` ('first', what
+    the pipeline uses), or the even / odd ones among the first 2 x max_volumes ('even', 'odd':
+    two independent halves, for the field comparison's split-half noise estimate)."""
+    n_vols, max_volumes = int(n_vols), int(max_volumes)
+    if subset == "first":
+        return list(range(min(max_volumes, n_vols)))
+    if subset not in ("even", "odd"):
+        raise ValueError(f"subset must be first, even or odd, not {subset!r}")
+    if n_vols < 2:
+        raise ValueError("a one-volume field-map scan cannot be split into halves")
+    return list(range(0 if subset == "even" else 1, min(2 * max_volumes, n_vols), 2))
+
+
+def prepare_topup(plan: dict, reference, max_volumes: int = 3, subset: str = "first") -> dict:
     """Merge TOPUP's input and write its --datain file.
 
     Volume order: the BOLD-polarity images first (the reference itself in the reverse
     scheme, the same-polarity field-map scan in the pair scheme), then the opposite ones.
     TOPUP aligns its undistorted space with volume 1, which is therefore the one whose
-    warp (``same_index`` 0) corrects the BOLD.
+    warp (``same_index`` 0) corrects the BOLD. ``plan`` is the session's plan or one field
+    group of it (same keys). ``subset``: which field-map volumes (_topup_indices).
     """
     scheme, tp = plan["scheme"], plan["topup"]
     if scheme not in ("pair", "reverse"):
@@ -249,8 +264,14 @@ def prepare_topup(plan: dict, reference, max_volumes: int = 3) -> dict:
         raise ValueError(f"TOPUP inputs are not on one grid: {pieces[0][0]} vs {pieces[1][0]}")
     files, rows = [], []
     for i, ((path, n, pe, ro), info) in enumerate(zip(pieces, infos)):
-        if info.n_vols > 1:
+        if info.n_vols > 1 and subset == "first":
             files.append(extract_volumes(path, 0, n, f"topup_in{i}.nii.gz"))
+        elif info.n_vols > 1:
+            idx = _topup_indices(info.n_vols, max_volumes, subset)
+            parts = [extract_volumes(path, j, 1, f"topup_in{i}_{j:03d}.nii.gz") for j in idx]
+            run(["fslmerge", "-t", f"topup_in{i}.nii.gz", *parts])
+            files.append(_abs(f"topup_in{i}.nii.gz"))
+            n = len(idx)
         else:
             files.append(os.fspath(path))
             n = 1
@@ -451,11 +472,178 @@ def identity_pe_correction(prefix: str = "pecorr") -> tuple[str, str]:
     return mat, _abs(f"{prefix}.json")
 
 
+# --------------------------------------------------------------------------- field groups
+def world_pose(link, moving_img, fixed_img) -> dict:
+    """The head's rotation and displacement from the fixed (session) reference's position to
+    the moving (group) reference's, in world (scanner) axes, from a FLIRT matrix ``link``
+    that maps the moving image's scaled-voxel mm onto the fixed image's: rotations about x
+    (pitch), y (roll) and z (yaw), R = Rz Ry Rx, and how far the fixed grid's centre moved."""
+    def frame(path):
+        info = image_info(path)
+        return info, fslxfm.scaled_voxel_matrix(info.shape, info.zooms, info.affine)
+
+    mi, ms = frame(moving_img)
+    fi, fs = frame(fixed_img)
+    lk = fslxfm.read_mat(link) if isinstance(link, (str, os.PathLike)) else np.asarray(link, float)
+    # world of the moving image -> world of the fixed one; its inverse is the head's motion
+    w = fi.affine @ np.linalg.inv(fs) @ lk @ ms @ np.linalg.inv(mi.affine)
+    p = np.linalg.inv(w)
+    r = p[:3, :3]
+    c = fi.affine @ np.append((np.asarray(fi.grid, float) - 1) / 2.0, 1.0)
+    shift = (p @ c - c)[:3]
+    angle = float(np.degrees(np.arccos(np.clip((np.trace(r) - 1.0) / 2.0, -1.0, 1.0))))
+    return {"pitch_deg": float(np.degrees(np.arctan2(r[2, 1], r[2, 2]))),
+            "roll_deg": float(np.degrees(np.arcsin(np.clip(-r[2, 0], -1.0, 1.0)))),
+            "yaw_deg": float(np.degrees(np.arctan2(r[1, 0], r[0, 0]))),
+            "rotation_deg": angle, "centre_shift_mm": float(np.linalg.norm(shift))}
+
+
+def stage_files(files: list, names: list) -> list:
+    """Hard links (else copies) of ``files`` under ``names`` in the working folder (None stays
+    None). A workflow that returns files of several field groups must not hold two files of
+    one name: Pydra collects a workflow's outputs into one folder and renames the second one
+    'x.nii (1).gz', which nibabel and FSL cannot read (see run_stem)."""
+    out = []
+    for f, name in zip(files, names):
+        if f is None:
+            out.append(None)
+            continue
+        dst = Path(name)
+        if dst.exists():
+            dst.unlink()
+        try:
+            os.link(os.fspath(f), dst)
+        except OSError:
+            import shutil
+
+            shutil.copy2(os.fspath(f), dst)
+        out.append(_abs(dst))
+    return out
+
+
+def group_file_name(label: str, role: str, src) -> str:
+    """fmapid-<label>_<role> with the source's extension (.nii.gz kept whole)."""
+    name = Path(os.fspath(src)).name
+    ext = ".nii.gz" if name.endswith(".nii.gz") else Path(name).suffix
+    return f"fmapid-{label}_{role}{ext}"
+
+
+def topup_field_of(topup_files: list) -> str:
+    """TOPUP's field (--fout) among a TOPUP run's files."""
+    hits = [f for f in topup_files if Path(os.fspath(f)).name == "topup_field.nii.gz"]
+    if len(hits) != 1:
+        raise ValueError(f"no single topup_field.nii.gz among {[Path(os.fspath(f)).name for f in topup_files]}")
+    return os.fspath(hits[0])
+
+
+def group_links(groups: list, references: list, premat_bases: list, postmats: list, warps: list,
+                undistorted: list, link_jacobians: list, link_fields: list, topup_jacobians: list,
+                topup_fields: list, same_indices: list, cost: str = "normcorr",
+                jacobian_modulation: bool = False, interp: str = "bspline5") -> dict:
+    """sdc_fields nearest: each field group's link to the session's head position, and its maps
+    there (the lists are in group order, as the plan's field_groups).
+
+    L_g: a 6-dof FLIRT of the group's undistorted reference to the session's undistorted
+    reference -- both corrected with their own fields, so the registration sees one anatomy,
+    not two distortions; the identity for the session's own group. The postmat of the group's
+    runs is Q_g = L_g (B_g A_g)^-1. TOPUP's Jacobian and field of each group are moved onto the
+    session reference grid with Q_g (one trilinear resampling: J(y) = J_k(B_g A_g L_g^-1 y),
+    as link_reference does with (B A)^-1); for the session's group they are link_reference's
+    own maps, so a session with one group is processed exactly as with one field. Also each
+    group's reference corrected through its own chain into the session's position (QC: it
+    should look like the session's undistorted reference) and its head pose relative to it.
+    """
+    s = next(i for i, g in enumerate(groups) if g["session"])
+    ref_s = os.fspath(references[s])
+    out = {k: [] for k in ("postmats", "jacobians", "fields", "links", "in_session")}
+    summary = []
+    for g, grp in enumerate(groups):
+        tag = f"group{g + 1:02d}"
+        if g == s:
+            link = _abs(fslxfm.write_mat(f"{tag}_link.mat", np.eye(4)))
+            q, jac, fld, ins = _abs(postmats[g]), _abs(link_jacobians[g]), _abs(link_fields[g]), \
+                _abs(undistorted[g])
+        else:
+            link, _ = flirt_rigid(undistorted[g], undistorted[s], f"{tag}_link.mat", cost=cost,
+                                  search=True)
+            q = _abs(fslxfm.write_mat(f"{tag}_postmat.mat", fslxfm.concat(
+                fslxfm.read_mat(postmats[g]), fslxfm.read_mat(link))))
+            k = int(same_indices[g])
+            jac, fld = _abs(f"{tag}_sdc_jacobian.nii.gz"), _abs(f"{tag}_field_on_reference.nii.gz")
+            for src, dst in ((topup_jacobians[g][k], jac), (topup_fields[g], fld)):
+                run(["applywarp", f"--in={src}", f"--ref={ref_s}", f"--premat={q}",
+                     "--interp=trilinear", "--datatype=float", f"--out={dst}"])
+            run(["convertwarp", f"--ref={ref_s}", f"--premat={premat_bases[g]}",
+                 f"--warp1={warps[g]}", f"--postmat={q}", "--rel", "--relout",
+                 f"--out={tag}_warp_to_session.nii.gz"])
+            ins = _abs(f"{tag}_reference_in_session.nii.gz")
+            apply_interpolation(references[g], ref_s, ins, interp,
+                                warp=_abs(f"{tag}_warp_to_session.nii.gz"),
+                                jacobian=jac if jacobian_modulation else None)
+        for k_, v in (("postmats", q), ("jacobians", jac), ("fields", fld), ("links", link),
+                      ("in_session", ins)):
+            out[k_].append(v)
+        summary.append({"label": grp["label"], "session": g == s,
+                        "reference": grp["reference"]["name"],
+                        "field_map_scans": [grp["topup"]["opposite"]["name"]]
+                        + ([grp["topup"]["same"]["name"]] if grp["topup"].get("same") else []),
+                        "runs": grp["runs"], "link": fslxfm.read_mat(link).tolist(),
+                        "pose_vs_session": world_pose(link, undistorted[g], undistorted[s])})
+    Path("field_groups.json").write_text(json.dumps(summary, indent=2) + "\n")
+    out["summary"] = summary
+    out["summary_file"] = _abs("field_groups.json")
+    return out
+
+
+def split_half_reason(group: dict, method: str, n_volumes: int) -> str | None:
+    """Why a field group's split-half noise estimate cannot be made (None: it can). Each half
+    needs its own field-map volumes and, in the reverse scheme, its own reference image (the
+    even or odd half of the motion reference's aligned volumes)."""
+    tp = group["topup"]
+    if any(int(x["n_vols"]) < 2 for x in [tp["opposite"]] + ([tp["same"]] if tp.get("same") else [])):
+        return "its field-map scan has a single volume"
+    if group["scheme"] == "reverse" and (method != "mean" or int(n_volumes) < 2):
+        return "its motion reference is a single volume (reference_method middle)"
+    return None
+
+
+def half_means(images: list) -> tuple[str, str]:
+    """Means of the even- and of the odd-numbered images: two independent halves of a motion
+    reference's aligned volumes (the field comparison's split-half noise estimate)."""
+    paths = [os.fspath(i) for i in images]
+    if len(paths) < 2:
+        raise ValueError("two halves need at least two volumes")
+    return (_abs(mean_image(paths[0::2], "mean_even.nii.gz")),
+            _abs(mean_image(paths[1::2], "mean_odd.nii.gz")))
+
+
+def compose_mats(first, then, out_file: str = "composed.mat") -> str:
+    """FLIRT matrix ``first`` followed by ``then`` (then @ first)."""
+    return _abs(fslxfm.write_mat(out_file, fslxfm.concat(fslxfm.read_mat(first),
+                                                          fslxfm.read_mat(then))))
+
+
+def resample_onto(image, reference, matrix, out_file: str) -> str:
+    """A smooth map (a field, a Jacobian) moved onto the reference grid by a FLIRT matrix
+    (applywarp --premat, trilinear), as link_reference moves TOPUP's maps."""
+    run(["applywarp", f"--in={image}", f"--ref={reference}", f"--premat={matrix}",
+         "--interp=trilinear", "--datatype=float", f"--out={out_file}"])
+    return _abs(out_file)
+
+
 # --------------------------------------------------------------------------- motion
-def motion_tsv(mats: list, reference, out_file: str = "motion.tsv") -> str:
+def motion_tsv(mats: list, reference, out_file: str = "motion.tsv", link=None) -> str:
+    """The motion table of a run from its FLIRT matrices (volume -> reference), about the
+    reference's centre; with ``link`` (sdc_fields nearest: the run's group -> the session
+    reference) each matrix is followed by it, so the table is relative to the session's
+    reference like every other run's."""
     info = image_info(reference)
     centre = fslxfm.image_centre_mm(info.shape, info.zooms, info.affine)
-    table = fslxfm.motion_table([fslxfm.read_mat(m) for m in mats], centre)
+    ms = [fslxfm.read_mat(m) for m in mats]
+    if link is not None:
+        lk = fslxfm.read_mat(link)
+        ms = [fslxfm.concat(m, lk) for m in ms]
+    table = fslxfm.motion_table(ms, centre)
     return _abs(fslxfm.write_tsv(out_file, table))
 
 

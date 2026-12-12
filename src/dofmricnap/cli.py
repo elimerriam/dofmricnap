@@ -1,12 +1,14 @@
-"""Command line: dofmricnap run | ingest | preprocess | mrtools | doctor."""
+"""Command line: dofmricnap run | ingest | preprocess | fields | mrtools | doctor."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,14 +20,15 @@ XNAT archive -> dcm2niix -> BIDS -> TOPUP + FLIRT -> one resampling per volume (
 
   dofmricnap run ARCHIVE --subject S --session SS --bids-dir DIR
   dofmricnap ingest ARCHIVE --subject S --session SS --bids-dir DIR [--dry-run]
-  dofmricnap preprocess --bids-dir DIR --subject S --session SS
+  dofmricnap preprocess --bids-dir DIR --subject S --session SS [--sdc-fields nearest]
+  dofmricnap fields --bids-dir DIR --subject S --session SS --out REPORT_DIR
   dofmricnap mrtools --bids-dir DIR --subject S --session SS --out SESSION_DIR
   dofmricnap doctor
 """
 
 # modules that run outside Pydra: they never change a cached result, so they stay out of the
 # cache key (a change to them must not make the next 'preprocess' recompute everything)
-OUTSIDE_PYDRA = ("cli.py", "derivatives.py", "mrtools.py", "matfile.py")
+OUTSIDE_PYDRA = ("cli.py", "derivatives.py", "mrtools.py", "matfile.py", "fieldcheck.py")
 
 
 def _label(text: str, prefix: str) -> str:
@@ -175,12 +178,14 @@ def preprocess_settings(args, config: dict) -> dict:
         settings["pe_correction"] = args.pe_correction
     if getattr(args, "motion_correction", None):
         settings["motion_correction"] = args.motion_correction
+    if getattr(args, "sdc_fields", None):
+        settings["sdc_fields"] = args.sdc_fields
     return PreprocConfig.from_dict(settings).as_dict()
 
 
 def cmd_preprocess(args, config: dict) -> Path:
     from .derivatives import publish_derivatives
-    from .workflows import Preprocess, session_fingerprint
+    from .workflows import Preprocess, PreprocessFieldGroups, session_fingerprint
 
     subject, session = _label(args.subject, "sub"), _label(args.session, "ses")
     bids_dir = Path(args.bids_dir).expanduser().resolve()
@@ -197,7 +202,9 @@ def cmd_preprocess(args, config: dict) -> Path:
     except ValueError as e:
         raise SystemExit(f"error: {e}") from None
     print(f"[dofmricnap] motion correction: {settings['motion_correction']}; per-run phase-encode "
-          f"correction: {'on' if settings['pe_correction'] else 'off'}")
+          f"correction: {'on' if settings['pe_correction'] else 'off'}"
+          + ("; one TOPUP field per field-map scan (sdc_fields nearest)"
+             if settings["sdc_fields"] == "nearest" else ""))
     if settings["motion_correction"] == "spm_unwarp":
         from .spm import SpmError, find_matlab, find_spm, spm_version
 
@@ -208,8 +215,9 @@ def cmd_preprocess(args, config: dict) -> Path:
             raise SystemExit(f"error: {e}") from None
         print(f"[dofmricnap] SPM Realign & Unwarp: MATLAB {settings['matlab']}, "
               f"{spm_version(settings['spm_dir'])[1]} {settings['spm_dir']}")
-    wf = Preprocess(session_dir=str(ses_dir), subject=subject, session=session,
-                    settings=settings, fingerprint=session_fingerprint(ses_dir))
+    workflow_cls = PreprocessFieldGroups if settings["sdc_fields"] == "nearest" else Preprocess
+    wf = workflow_cls(session_dir=str(ses_dir), subject=subject, session=session,
+                      settings=settings, fingerprint=session_fingerprint(ses_dir))
     out = _submit(wf, args, "preprocess")
     for w in out.plan.get("warnings", []):
         print(f"[dofmricnap] note: {w}")
@@ -217,8 +225,63 @@ def cmd_preprocess(args, config: dict) -> Path:
                               overwrite=args.overwrite)
     print(f"[dofmricnap] TOPUP scheme: {out.plan['scheme']}; reference run: "
           f"{out.plan['reference']['name']}")
+    for g in out.plan.get("field_groups") or []:
+        print(f"[dofmricnap] field group {g['label']}: {g['topup']['opposite']['name']} -> "
+              f"{len(g['runs'])} run(s), reference {g['reference']['name']}"
+              + (" (the session's)" if g["session"] else ""))
     print(f"[dofmricnap] derivatives written: {dst}")
     return dst
+
+
+def cmd_fields(args, config: dict) -> Path:
+    """Step 2 of several field-map scans: does each scan measure a different field? TOPUP on
+    every scan (one field group each, as with --sdc-fields nearest), the fields moved into the
+    session reference's head position, and their local differences compared with TOPUP's own
+    noise (fieldcheck.py). Writes a report and maps into --out; changes nothing else."""
+    from .fieldcheck import analyse, write_report
+    from .plan import PreprocConfig
+    from .steps import split_half_reason
+    from .workflows import FieldMaps, session_fingerprint
+
+    subject, session = _label(args.subject, "sub"), _label(args.session, "ses")
+    ses_dir = Path(args.bids_dir).expanduser().resolve() / f"sub-{subject}" / f"ses-{session}"
+    if not ses_dir.is_dir():
+        raise SystemExit(f"error: {ses_dir} does not exist")
+    out = Path(args.out).expanduser().resolve()
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise SystemExit(f"error: {out} exists and is not an empty folder (--out must be new or empty)")
+    roi = Path(args.roi).expanduser().resolve() if args.roi else None
+    if roi is not None and not roi.is_file():
+        raise SystemExit(f"error: --roi {roi}: not a file")
+    settings = dict(config.get("preprocess", {}))
+    ignored = sorted(k for k in ("sdc", "fmap", "motion_correction", "sdc_fields", "spm_options")
+                     if k in settings)
+    settings.update(sdc=True, sdc_fields="nearest", motion_correction="flirt", fmap=None)
+    settings.pop("spm_options", None)
+    try:
+        settings = PreprocConfig.from_dict(settings).as_dict()
+    except ValueError as e:
+        raise SystemExit(f"error: {e}") from None
+    if ignored:
+        print(f"[dofmricnap] note: 'fields' ignores these settings of the config: {', '.join(ignored)}")
+    wf = FieldMaps(session_dir=str(ses_dir), subject=subject, session=session, settings=settings,
+                   fingerprint=session_fingerprint(ses_dir), split_half=not args.no_split_half)
+    res = _submit(wf, args, "fields")
+    plan = res.plan
+    why = [None if a is not None else ("--no-split-half" if args.no_split_half else
+                                       split_half_reason(g, settings["reference_method"],
+                                                         settings["reference_volumes"]))
+           for g, a in zip(plan["field_groups"], res.half_a)]
+    out.mkdir(parents=True, exist_ok=True)
+    summary = json.loads(Path(os.fspath(res.summary)).read_text())
+    rep = analyse(plan, list(res.fields), list(res.half_a), list(res.half_b),
+                  res.session_undistorted, summary, out, roi=roi, why_no_halves=why)
+    for g, f in zip(plan["field_groups"], res.in_session):
+        shutil.copy2(os.fspath(f), out / "maps" / f"boldref_undistorted_{g['label']}.nii.gz")
+    _, text = write_report(rep, out)
+    print("\n" + Path(text).read_text())
+    print(f"[dofmricnap] report and maps written: {out}")
+    return out
 
 
 def cmd_mrtools(args) -> Path:
@@ -375,6 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--motion-correction", choices=["flirt", "spm_unwarp"],
                         help="flirt (default): FLIRT per volume + one combined warp; "
                              "spm_unwarp: SPM Realign & Unwarp of all runs (needs MATLAB + SPM)")
+        sp.add_argument("--sdc-fields", choices=["one", "nearest"],
+                        help="one (default): one TOPUP field for the session, from the field-map "
+                             "scan nearest the reference run; nearest: one field per field-map "
+                             "scan, every run corrected with the field of its nearest scan "
+                             "(setting sdc_fields; see 'dofmricnap fields')")
 
     sp = sub.add_parser("run", help="archive -> BIDS -> preprocessed derivatives")
     sp.add_argument("archive", help="XNAT download (.tgz, .tar.gz, .tar or .zip)")
@@ -407,6 +475,20 @@ def build_parser() -> argparse.ArgumentParser:
     motion_options(sp)
     sp.add_argument("--overwrite", action="store_true",
                     help="replace this session's existing derivatives")
+
+    sp = sub.add_parser(
+        "fields", help="compare the fields of a session's field-map scans (before --sdc-fields nearest)",
+        description="For a session with several field-map (blip-reverse) scans: TOPUP on each "
+                    "scan, every field moved into the motion reference's head position, and their "
+                    "local differences -- what is left after the constant shift and the stretch/"
+                    "shears that motion correction and pe_correction already handle -- compared "
+                    "with TOPUP's own noise (two half-data estimates of each field). Writes "
+                    "fields_report.txt/.json and maps into --out; nothing else changes.")
+    common(sp)
+    sp.add_argument("--out", required=True, help="folder for the report and maps (new or empty)")
+    sp.add_argument("--roi", help="optional mask (NIfTI, on the motion reference's grid) to report too")
+    sp.add_argument("--no-split-half", action="store_true",
+                    help="skip the noise estimate (two extra TOPUPs per scan)")
 
     sp = sub.add_parser(
         "mrtools", help="BIDS session + derivatives -> mrTools session folder",
@@ -448,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
         cmd_ingest(args, config)
     elif args.command == "preprocess":
         cmd_preprocess(args, config)
+    elif args.command == "fields":
+        cmd_fields(args, config)
     elif args.command == "run":
         cmd_run(args, config)
     return 0

@@ -179,3 +179,102 @@ def test_pe_correction_and_spm_unwarp_through_pydra(fake_fsl, fake_matlab, tmp_p
     assert cli.main(["mrtools", "--bids-dir", str(bids), "--subject", "01", "--session", "01",
                      "--deriv-dir", str(tmp_path / "spm"), "--out", str(tmp_path / "mrt")]) == 0
     assert len(list((tmp_path / "mrt" / "Raw" / "TSeries").glob("*.mat"))) == 1
+
+
+# ----------------------------------------------------------------------------- field groups
+def _layout_session(tmp_path, layout):
+    from synth import make_layout_session
+
+    return make_layout_session(tmp_path / "bids", coarse_phantom(), layout, shape=SHAPE, vox=VOX,
+                               n_vols=5, noise=1.0)
+
+
+def _same_files(a: Path, b: Path):
+    """Two derivative folders hold the same results (images by value, text by content)."""
+    names = sorted(p.relative_to(a) for p in a.rglob("*") if p.is_file())
+    assert names == sorted(p.relative_to(b) for p in b.rglob("*") if p.is_file())
+    for rel in names:
+        if rel.name.endswith(".nii.gz"):
+            assert np.array_equal(np.asarray(nib.load(a / rel).dataobj),
+                                  np.asarray(nib.load(b / rel).dataobj)), rel
+        elif rel.name.endswith(("desc-plan.json", "desc-preproc_bold.json")):
+            continue                          # they record the setting itself
+        else:
+            assert (a / rel).read_bytes() == (b / rel).read_bytes(), rel
+
+
+def test_fields_with_pair_scans_and_a_middle_reference(fake_fsl, tmp_path):
+    """Pair-scheme groups need no half references (a one-volume reference made `fields` fail,
+    review 2026-12-12); their odd half is moved into the even half's frame by a FLIRT of the
+    same-polarity scan's volume 1 to its volume 0."""
+    _layout_session(tmp_path, ["pair", "bold", "bold", "pair", "bold", "bold"])
+    cfg = tmp_path / "middle.yaml"
+    cfg.write_text("preprocess:\n  reference_method: middle\n")
+    assert cli.main(["fields", "--bids-dir", str(tmp_path / "bids"), "--subject", "01",
+                     "--session", "01", "--work-dir", str(tmp_path / "work"), "--worker", "debug",
+                     "--config", str(cfg), "--out", str(tmp_path / "fields")]) == 0
+    rep = json.loads((tmp_path / "fields" / "fields_report.json").read_text())
+    assert [g["split_half"]["available"] for g in rep["groups"]] == [True, True]
+    calls = [json.loads(ln) for ln in fake_fsl.read_text().splitlines()]
+    odd_to_even = [c for c in calls if c[0] == "flirt" and c[c.index("-in") + 1].endswith("volume_0001.nii.gz")]
+    assert len(odd_to_even) == 2
+    assert all(c[c.index("-ref") + 1].endswith("volume_0000.nii.gz") for c in odd_to_even)
+
+
+def test_sdc_fields_nearest_with_one_scan_is_the_single_field(fake_fsl, tmp_path, capsys):
+    """One field-map scan: --sdc-fields nearest computes exactly what the single field does
+    (other cache entries, the same numbers and the same published files)."""
+    _layout_session(tmp_path, ["blip", "bold", "bold"])
+    base = ["preprocess", "--bids-dir", str(tmp_path / "bids"), "--subject", "01", "--session",
+            "01", "--work-dir", str(tmp_path / "work"), "--worker", "debug"]
+    assert cli.main(base + ["--deriv-dir", str(tmp_path / "one")]) == 0
+    assert cli.main(base + ["--deriv-dir", str(tmp_path / "near"), "--sdc-fields", "nearest"]) == 0
+    out = capsys.readouterr().out
+    assert "one TOPUP field per field-map scan" in out and "so the session has one field" in out
+    _same_files(tmp_path / "one" / "sub-01" / "ses-01", tmp_path / "near" / "sub-01" / "ses-01")
+
+
+def test_sdc_fields_nearest_and_the_field_comparison(fake_fsl, tmp_path, capsys):
+    """Three field-map scans: `fields` (TOPUP per scan + split halves, the report) and then
+    `preprocess --sdc-fields nearest`, which finds the groups' TOPUPs in the cache; the
+    published per-group files; the mrTools export of the result."""
+    _layout_session(tmp_path, ["blip", "bold", "bold", "blip", "bold", "bold", "blip"])
+    bids, work = tmp_path / "bids", tmp_path / "work"
+    common = ["--bids-dir", str(bids), "--subject", "01", "--session", "01",
+              "--work-dir", str(work), "--worker", "debug"]
+    assert cli.main(["fields", *common, "--out", str(tmp_path / "fields")]) == 0
+    rep = json.loads((tmp_path / "fields" / "fields_report.json").read_text())
+    assert len(rep["groups"]) == 3 and len(rep["pairs"]) == 3
+    assert all(g["split_half"]["available"] for g in rep["groups"])
+    assert (tmp_path / "fields" / "fields_report.txt").read_text().startswith("dofmricnap fields")
+    maps = tmp_path / "fields" / "maps"
+    labels = [g["label"] for g in rep["groups"]]
+    for lab in labels:
+        assert (maps / f"boldref_undistorted_{lab}.nii.gz").exists()
+        assert (maps / f"splithalf_{lab}_local_mm.nii.gz").exists()
+    n_topup = sum(1 for c in _calls(fake_fsl) if c == "topup")
+    assert n_topup == 3 * 3                    # each scan: the field and its two halves
+    # --out must be new or empty
+    with pytest.raises(SystemExit, match="empty"):
+        cli.main(["fields", *common, "--out", str(tmp_path / "fields")])
+
+    assert cli.main(["preprocess", *common, "--sdc-fields", "nearest"]) == 0
+    assert sum(1 for c in _calls(fake_fsl) if c == "topup") == n_topup     # TOPUPs reused
+    der = bids / "derivatives" / "dofmricnap" / "sub-01" / "ses-01"
+    plan = json.loads((der / "sub-01_ses-01_desc-plan.json").read_text())
+    assert [r["field_group"] for r in plan["runs"]] == [0, 1, 1, 2]
+    for lab in labels:
+        assert (der / "xfm" / f"sub-01_ses-01_fmapid-{lab}_desc-link_xfm.mat").exists()
+        assert (der / f"sub-01_ses-01_fmapid-{lab}_desc-sdc_jacobian.nii.gz").exists()
+    for run in plan["runs"]:
+        stem = run["name"].replace("_bold.nii.gz", "")
+        meta = json.loads((der / "func" / f"{stem}_desc-preproc_bold.json").read_text())
+        assert meta["FieldGroup"] == labels[run["field_group"]]
+        assert nib.load(der / "func" / f"{stem}_desc-preproc_bold.nii.gz").shape == SHAPE + (5,)
+    assert cli.main(["mrtools", "--bids-dir", str(bids), "--subject", "01", "--session", "01",
+                     "--out", str(tmp_path / "mrt")]) == 0
+    assert len(list((tmp_path / "mrt" / "Raw" / "TSeries").glob("*.mat"))) == 4
+    # spm_unwarp cannot use field groups: refused before anything runs
+    with pytest.raises(SystemExit, match="sdc_fields"):
+        cli.main(["preprocess", *common, "--sdc-fields", "nearest", "--motion-correction",
+                  "spm_unwarp", "--deriv-dir", str(tmp_path / "x")])

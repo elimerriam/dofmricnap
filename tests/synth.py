@@ -42,10 +42,14 @@ class Phantom:
 
     The default field (up to 70 Hz) is smooth; ``field_scale`` scales it and ``sharp_amp``
     adds a narrow bump near the frontal sinus, for 7T-like large and sharp distortions.
+    ``pose_bumps`` makes the field change with the head's orientation, as a real field does
+    (the motion-by-susceptibility interaction), beyond moving rigidly with the head: each
+    (Hz per degree of pitch, Hz per degree of roll, centre in head mm, sigma mm) adds a
+    Gaussian bump scaled by the pose's pitch (rotation about x) and roll (about y).
     """
 
     def __init__(self, seed: int = 0, field_scale: float = 1.0, sharp_amp: float = 0.0,
-                 sharp_sigma: float = 7.0, sharp_centre=(0.0, 64.0, -14.0)):
+                 sharp_sigma: float = 7.0, sharp_centre=(0.0, 64.0, -14.0), pose_bumps=()):
         rng = np.random.default_rng(seed)
         self.blobs = [
             (rng.uniform([-40, -50, -22], [40, 50, 22]), rng.uniform(5, 11), rng.uniform(-35, 45))
@@ -53,6 +57,8 @@ class Phantom:
         ]
         self.field_scale = field_scale
         self.sharp = (sharp_amp, sharp_sigma, np.asarray(sharp_centre, dtype=float))
+        self.pose_bumps = [(float(a), float(b), np.asarray(c, dtype=float), float(s))
+                           for a, b, c, s in pose_bumps]
 
     def g(self, q: np.ndarray) -> np.ndarray:
         x, y, z = q[..., 0], q[..., 1], q[..., 2]
@@ -74,6 +80,24 @@ class Phantom:
         if amp:
             f = f + amp * np.exp(-np.sum((q - centre) ** 2, axis=-1) / (2 * sigma ** 2))
         return f
+
+    def field_at(self, q: np.ndarray, pose) -> np.ndarray:
+        """The field with the head at ``pose``: field(q) plus the pose-dependent bumps."""
+        f = self.field(q)
+        if self.pose_bumps:
+            pitch, roll = pitch_roll(pose)
+            for a_pitch, a_roll, centre, sigma in self.pose_bumps:
+                f = f + (a_pitch * pitch + a_roll * roll) * np.exp(
+                    -np.sum((q - centre) ** 2, axis=-1) / (2 * sigma ** 2))
+        return f
+
+
+def pitch_roll(pose) -> tuple[float, float]:
+    """Rotation about x (pitch) and about y (roll), degrees, of a pose made by ``rigid``
+    (R = Rz Ry Rx)."""
+    r = np.asarray(pose, dtype=float)[:3, :3]
+    return (float(np.degrees(np.arctan2(r[2, 1], r[2, 2]))),
+            float(np.degrees(np.arcsin(np.clip(-r[2, 0], -1.0, 1.0)))))
 
 
 def coarse_phantom() -> Phantom:
@@ -100,7 +124,7 @@ def truth_field(ph: Phantom, shape, affine, pose) -> np.ndarray:
     i, j, k = np.meshgrid(*[np.arange(n) for n in shape[:3]], indexing="ij")
     p = _world(affine, i, j, k)
     inv = np.linalg.inv(pose)
-    return ph.field(p @ inv[:3, :3].T + inv[:3, 3])
+    return ph.field_at(p @ inv[:3, :3].T + inv[:3, 3], pose)
 
 
 def simulate_epi(ph: Phantom, shape, affine, pose, pe_sign: int, readout: float,
@@ -114,7 +138,7 @@ def simulate_epi(ph: Phantom, shape, affine, pose, pe_sign: int, readout: float,
     p = _world(affine, np.broadcast_to(ia[..., None], big), np.broadcast_to(jf, big),
                np.broadcast_to(kc[..., None], big))
     q = p @ inv[:3, :3].T + inv[:3, 3]
-    jobs = jf + pe_sign * readout * ph.field(q)          # (nx, nz, nf), increasing in jf
+    jobs = jf + pe_sign * readout * ph.field_at(q, pose)          # (nx, nz, nf), increasing in jf
     djo = np.gradient(jobs, jf, axis=2)
     if djo.min() <= 0.02:
         raise ValueError(f"the field folds the image over (d(position)/dj down to {djo.min():.3f}); "
@@ -204,6 +228,57 @@ def make_bids_session(root, ph: Phantom, shape=(64, 72, 36), vox=(2.5, 2.5, 2.5)
     write_json(Path(root) / "dataset_description.json", {"Name": "synthetic", "BIDSVersion": "1.10.0"})
     return {"affine": affine, "shape": shape, "zooms": vox, "poses": motion,
             "reference_index": (n_vols - 1) // 2, "raw": bold, "session_dir": ses}
+
+
+def make_layout_session(root, ph: Phantom, layout, shape=(16, 16, 8), vox=(10.0, 10.0, 10.0),
+                        n_vols=4, fmap_vols=3, readout=0.05, tr=2.0, noise=0.0, seed=3,
+                        motion=None, subject="01", session="01", field_strength=None) -> dict:
+    """A BIDS session acquired in the order of ``layout``, for the field groups.
+
+    Each item is 'bold' (a run, PE j-, 'AP'), 'blip' (a lone reverse-PE field-map EPI, PE j)
+    or 'pair' (PA then AP field-map EPIs, two series), or (kind, pose) to put the head at a
+    pose; series numbers follow the order, from 1. ``motion``: {run number: per-volume poses}
+    for runs that move. Returns the ground truth: affine, the runs (name, poses, series) and
+    the field-map scans (names, pose, series of the first), and the session folder.
+    """
+    rng = np.random.default_rng(seed)
+    b0 = {} if field_strength is None else {"MagneticFieldStrength": field_strength}
+    affine = make_affine(shape, vox)
+    ses = Path(root) / f"sub-{subject}" / f"ses-{session}"
+    pre = f"sub-{subject}_ses-{session}"
+    runs, fmaps = [], []
+    sn = 0
+    for item in layout:
+        kind, pose = (item, rigid()) if isinstance(item, str) else item
+        if kind == "bold":
+            sn += 1
+            n = len(runs) + 1
+            poses = (motion or {}).get(n) or [pose] * n_vols
+            vols = [simulate_epi(ph, shape, affine, p, -1, readout, noise, rng) for p in poses]
+            name = f"{pre}_task-synth_run-{n:02d}_bold"
+            save_nifti(np.stack(vols, axis=3), affine, ses / "func" / f"{name}.nii.gz", tr=tr)
+            write_json(ses / "func" / f"{name}.json", {
+                "PhaseEncodingDirection": "j-", "TotalReadoutTime": readout, "RepetitionTime": tr,
+                "TaskName": "synth", "SeriesNumber": sn, **b0})
+            runs.append({"name": f"{name}.nii.gz", "poses": poses, "series": sn})
+        elif kind in ("blip", "pair"):
+            n = len(fmaps) + 1
+            names, first = [], sn + 1
+            for d, sign, pe in [("PA", +1, "j")] + ([("AP", -1, "j-")] if kind == "pair" else []):
+                sn += 1
+                data = np.stack([simulate_epi(ph, shape, affine, pose, sign, readout, noise, rng)
+                                 for _ in range(fmap_vols)], axis=3)
+                name = f"{pre}_dir-{d}_run-{n:02d}_epi"
+                save_nifti(data, affine, ses / "fmap" / f"{name}.nii.gz", tr=tr)
+                write_json(ses / "fmap" / f"{name}.json", {
+                    "PhaseEncodingDirection": pe, "TotalReadoutTime": readout, "SeriesNumber": sn, **b0})
+                names.append(f"{name}.nii.gz")
+            fmaps.append({"names": names, "pose": pose, "series": first})
+        else:
+            raise ValueError(f"unknown layout item {kind!r}")
+    write_json(Path(root) / "dataset_description.json", {"Name": "synthetic", "BIDSVersion": "1.10.0"})
+    return {"affine": affine, "shape": shape, "zooms": vox, "runs": runs, "fmaps": fmaps,
+            "session_dir": ses}
 
 
 def make_fake_xnat_archive(path, series: list[dict]) -> Path:

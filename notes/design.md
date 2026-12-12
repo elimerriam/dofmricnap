@@ -201,7 +201,8 @@ per task in SeriesNumber order. Field-map EPIs get `IntendedFor` (all BOLD runs 
 along their axis) and `B0FieldIdentifier` (`ses<label>pepolarNN`, unique within the subject);
 opposite-polarity neighbours on one grid form one group. A lone reverse scan's group also tags
 the nearest opposite-polarity BOLD run with its identifier (that run contributes to the
-estimate); every BOLD run gets `B0FieldSource` = the nearest group that can be estimated for it.
+estimate; of two equally near runs the one after the scan, as section 10 pairs them); every BOLD
+run gets `B0FieldSource` = the nearest group that can be estimated for it.
 Every decision, including "skipped: localizer", is written to `sub-X_ses-Y_conversion.tsv`
 beside `scans.tsv`.
 
@@ -391,3 +392,106 @@ SPM26's source (26.10.01):
   intensity (the Jacobian of the field change, ~4 % there), which neither path corrects. Applying
   the Jacobian of Unwarp's derivative fields per volume would be the next step if wanted.
 
+## 10. Field groups (`sdc_fields: nearest`, plan._field_groups, workflows.PreprocessFieldGroups)
+
+A session can hold several field-map (blip-reverse) scans, e.g. at the start, in the middle and
+at the end. The single field (`sdc_fields: one`, the default) uses the one nearest the reference
+run. Because the field changes with head orientation (sections 8 and 9), a field measured near a
+run in time and pose can describe it better: `nearest` makes a field group of every usable scan.
+
+Assignment (plan.py; the single-field selection is not made at all). Every field-map scan of the
+polarity opposite to the BOLD is a candidate. It is paired (pair scheme) only with a same-polarity
+scan of its grid and contrast that belongs to it -- the same B0FieldIdentifier when both have one,
+else no BOLD run acquired in between -- and each same-polarity scan serves one pair: a partner from
+another part of the session would mix two head positions in one TOPUP (found in review). Otherwise
+it is used alone (reverse scheme) if it is on the BOLD grid with the BOLD's contrast. Each run goes
+to the scan named by its sidecar's B0FieldSource (a string or a list; matched against the scan's
+own identifier; dofmricnap's ingest sets it to the nearest scan), else among the scans whose
+IntendedFor lists it when that singles some out, else among all, to the nearest in acquisition
+order (series numbers of the opposite-polarity scans, which must then be known; a tie goes to the
+earlier scan). A scan no run is nearest to is not used. The reference run's group is the
+session's. Labels are the identifiers, made unique (fmapNN where missing or taken).
+
+The chain for volume i of a run in group g, extending section 2 (A_g, B_g, W_g as A, B, W_k but
+for the group's TOPUP, whose first input is the group's reference R_g):
+
+```
+D_i -M_i-> D_{R_g} -A_g-> T_k^g -B_g-> . -W_g-> U^g -(B_g A_g)^-1-> U_{R_g} -L_g-> U_r
+P_i = B_g A_g F^-1 M_i          (premat; F^-1 from pe_correction, fitted against R_g)
+Q_g = L_g (B_g A_g)^-1          (postmat)
+```
+
+- R_g: the motion reference procedure applied to the group's run nearest the scan (on a tie the
+  run after it: TOPUP pairs the scan with this image and assumes one field in both, so they should
+  share a head pose; a scan acquired after a break measures the field of the runs after it).
+- M_i: FLIRT of every volume to R_g -- images that carry the same distortion (the HCP reasoning of
+  section 2, now within the group).
+- L_g: 6-dof FLIRT (`group_link_cost`, normcorr) of the group's undistorted reference to the
+  session's undistorted reference, both corrected with their own fields, so the registration sees
+  one anatomy rather than two distortions; identity for the session's group.
+- The Jacobian applied to the group's runs: TOPUP's Jacobian of volume k moved onto the session
+  grid with Q_g (J(y) = J_k(B_g A_g L_g^-1 y), one trilinear resampling), times det F as before.
+- The motion table composes L_g M_i, so every run's is relative to the session reference; the
+  published FLIRT matrices are M_i (to R_g); the mrTools export composes L_g F^-1 M_i.
+
+Still one combined warp (convertwarp) and one interpolation per volume, on the session reference's
+grid and in its head position. The session's group runs the single-field steps (the motion
+reference, TOPUP with the group's scan, the link) with an identity link that changes no number, so
+when its scan is the one the single field would choose, its runs' outputs equal the single field's
+(the single field prefers a pair to a nearer lone blip, so in mixed sessions they can differ). A
+session with one scan gives the single field's outputs file for file (tests/test_pydra_smoke.py);
+that the session group's runs are unchanged next to other groups is checked with real FSL
+(tests/test_fsl_fieldmaps.py). Refused with spm_unwarp (one static field for every run),
+with `fmap` (one chosen scan), and with an SBRef reference (each group's reference is a mean of its
+own run). Outputs: the session-level files are the session group's; every group's files are
+published under fmapid-<label> (as fMRIPrep names fieldmaps; the label is the scan's
+B0FieldIdentifier). Inside Pydra, every per-group file an outer workflow returns gets a unique name
+(StageGroupFiles): Pydra collects a workflow's outputs into one folder and renames a second file of
+the same name "x.nii (1).gz", which nibabel and FSL cannot open (the problem steps.run_stem
+solves for runs).
+
+What it does not do: the field still moves rigidly within a group, so a run far from its scan in
+pose keeps that part of the change (pe_correction handles its affine part); the receive-field and
+intensity changes are not corrected; TOPUP's noise enters each group's field separately, so groups
+add between-group differences where the field did not change. Hence the measurement first
+(section 11) and a task-based comparison of both settings.
+
+## 11. The field comparison (`dofmricnap fields`, workflows.FieldMaps, fieldcheck.py)
+
+FieldMaps runs the field groups' steps (the same tasks, so the same cache entries, as
+PreprocessFieldGroups) and returns every group's TOPUP field (Hz) moved onto the session grid with
+Q_g, i.e. into the session reference's head position. With split halves (default), two more
+TOPUPs per group, on the even and on the odd field-map volumes among the first 2 x
+topup_max_volumes. Reverse scheme: each is paired with the even or odd half of the reference's
+aligned volumes (all in the reference's position, so both halves are in the full field's frame).
+Pair scheme: TOPUP's frame is its first same-polarity volume, 1 for the odd half, so that half is
+first moved into volume 0's frame (FLIRT of volume 1 to volume 0, images with one distortion;
+found in review). A half has at most as many field-map volumes as the full estimate and half the
+reference's volumes, so it is at least as noisy. fieldcheck.py (outside
+Pydra: a change to the report never invalidates TOPUP runs) then compares every pair of groups:
+
+- the difference in displacement along phase encode, (f_b - f_a) x readout x voxel size along PE:
+  TOPUP's own conversion with the readout it was given (also when assume_equal_readout supplied
+  0.05 s: the displacements are then those the correction applies; found in review);
+- a robust fit (least squares, then Tukey's biweight, scale floor 0.01 mm) of a constant -- a
+  change of the scanner's frequency, a shift along PE that motion correction absorbs -- and a
+  linear gradient in scanner coordinates -- the stretch (component along PE) and shears that
+  pe_correction fits per run;
+- what is left, the local difference: RMS and 95th percentile of its size in the brain (the
+  session's undistorted reference above 20 % of its 99th percentile, eroded one voxel, where every
+  map is defined: applywarp writes 0 outside a map, which a rotated group's slab edges reach) and
+  its posterior, middle and anterior thirds along scanner y, plus an optional ROI;
+- the noise floor: the same measure of each group's split-half difference, n_g; a between-group
+  difference that is TOPUP noise only has an RMS of at most sqrt((n_a^2 + n_b^2) / 2) ("TOPUP
+  noise");
+- the link error: both halves are moved with the same link, so they do not see an error of L_g. A
+  rigid link off by an isotropic displacement of RMS size s (LINK_PRECISION_MM, 0.05 mm: FLIRT
+  recovered a known motion of a 7T test reference to 0.025-0.065 mm) moves a field d by
+  grad(d) . delta, RMS |grad d| s / sqrt(3), summed over the pair's non-session groups ("link
+  error"): large only where the field is steep, near the sinuses. Without a real change the local
+  RMS would be about sqrt(TOPUP noise^2 + link error^2).
+
+Head poses come from L_g in scanner axes (pitch about x, roll about y, yaw about z; steps.world_pose).
+Checked on synthetic maps (tests/test_fieldcheck.py: a known shift, gradient and bump are separated,
+the noise floor equals the noise put in) and with real FSL on a session whose field grows a local
+bump with pitch (tests/test_fsl_fieldmaps.py).
