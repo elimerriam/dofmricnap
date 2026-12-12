@@ -20,11 +20,13 @@ import numpy as np
 from . import __version__
 from .niftiutil import (
     ImageInfo,
+    acquisition_midpoint,
     image_info,
     pe_dir_label,
     pe_world_vector,
     same_grid,
     split_volumes,
+    times_follow_series,
     trailing_noise_volumes,
 )
 
@@ -165,6 +167,12 @@ class Series:
     def is_nd_twin(self) -> bool:
         """Siemens saves gradient-nonlinearity-uncorrected twins as '<name>_ND'."""
         return bool(re.search(r"(^|_)nd$", self.description.strip().lower()))
+
+    @property
+    def t_mid(self) -> float | None:
+        """Seconds since midnight of the scan's middle (AcquisitionTime + half its duration)."""
+        return acquisition_midpoint(self.meta, self.info.n_vols,
+                                    self.meta.get("RepetitionTime") or self.info.tr)
 
     def acq_time(self) -> str:
         dt = self.meta.get("AcquisitionDateTime")
@@ -584,19 +592,27 @@ def build_session(
 
     # A group of two opposite-polarity scans estimates a field by itself. A group of one scan
     # (a lone reverse-PE scan) needs a BOLD run of the opposite polarity: the nearest such
-    # run (lowest echo first; between two equally near runs the one after the scan, as
+    # run in time (lowest echo first; between two equally near runs the one after the scan, as
     # plan.py pairs it with sdc_fields nearest) also gets the group's B0FieldIdentifier. Every
     # BOLD run gets B0FieldSource = the nearest group that can be estimated for it.
     members: dict[str, list[int]] = {}
     for sn, gid in sorted(groups.items()):
         members.setdefault(gid, []).append(sn)
+    # "nearest" in time: the middles of the scans, from their AcquisitionTime when every BOLD run
+    # and field-map scan has one (and the times follow the series numbers), else series numbers
+    by_time = times_follow_series(
+        [(d.series.series_number, d.series.t_mid) for d in bold_decisions + list(fmap_by_series.values())])
+
+    def distance(a: Series, b: Series) -> float:
+        return abs(a.t_mid - b.t_mid) if by_time else abs(a.series_number - b.series_number)
+
     contributes: dict[int, list[str]] = {}
     for gid in sorted(members):
         if len(members[gid]) != 1:
             continue
         fm = fmap_by_series[members[gid][0]]
-        cands = sorted((abs(b.series.series_number - fm.series.series_number),
-                        b.series.echo_number or 0, -b.series.series_number, i)
+        cands = sorted((distance(b.series, fm.series), b.series.echo_number or 0,
+                        -b.series.series_number, i)
                        for i, b in enumerate(bold_decisions) if _polarity(b, fm) == -1)
         if cands:
             contributes.setdefault(id(bold_decisions[cands[0][3]]), []).append(gid)
@@ -610,7 +626,7 @@ def build_session(
             else:
                 ok = len(scans) == 1 and _polarity(b, scans[0]) == -1
             if ok:
-                dist = min(abs(f.series.series_number - b.series.series_number) for f in scans)
+                dist = min(distance(f.series, b.series) for f in scans)
                 usable.append((dist, gid))
         if usable:
             source_of[id(b)] = min(usable)[1]

@@ -196,6 +196,69 @@ def test_off_grid_blip_is_not_used(tmp_path):
     assert any("dir-PA_run-03_epi" in w and "not used" in w for w in p["warnings"])
 
 
+def _set_times(ses, times):
+    """AcquisitionTime (HH:MM:SS) of each scan, by series number, as dcm2niix writes it."""
+    d = ses["session_dir"]
+    for js in list((d / "func").glob("*_bold.json")) + list((d / "fmap").glob("*_epi.json")):
+        sn = json.loads(js.read_text())["SeriesNumber"]
+        if sn in times:
+            _edit_json(js, AcquisitionTime=times[sn])
+
+
+def test_nearest_in_time_when_the_sidecars_have_acquisition_times(tmp_path):
+    """A break after run-02: by series numbers run-02 would go to the second scan, by time it
+    belongs with the first; run-04 is nearer in time to the last scan; the second group's
+    reference is its run nearest in time to the scan (run-03)."""
+    ses = _session(tmp_path)          # series: blip 1, run-01 2, run-02 3, blip 4, run-03 5, run-04 6, blip 7
+    times = {1: "10:00:00", 2: "10:01:00", 3: "10:02:00", 4: "10:30:00", 5: "10:31:00",
+             6: "10:32:00", 7: "10:33:00"}
+    _set_times(ses, times)
+    p = _plan(ses, sdc_fields="nearest")
+    g = p["field_groups"]
+    assert [r["field_group"] for r in p["runs"]] == [0, 0, 1, 2]
+    assert g[1]["reference"]["name"] == "sub-01_ses-01_task-synth_run-03_bold.nii.gz"
+    assert {x["nearest_by"] for x in g} == {"acquisition time"}
+    # one time missing, or times that do not follow the series numbers (past midnight): series
+    times[6] = "00:02:00"
+    _set_times(ses, times)
+    p = _plan(ses, sdc_fields="nearest")
+    assert {x["nearest_by"] for x in p["field_groups"]} == {"series number"}
+    assert [r["field_group"] for r in p["runs"]] == [0, 1, 1, 2]
+
+
+def test_acquisition_midpoint_and_order():
+    from dofmricnap.niftiutil import acquisition_midpoint, times_follow_series
+
+    assert acquisition_midpoint({"AcquisitionTime": "10:24:55.3625"}, 144, 2.0) == pytest.approx(
+        10 * 3600 + 24 * 60 + 55.3625 + 144.0)
+    assert acquisition_midpoint({"AcquisitionTime": "n/a"}, 10, 2.0) is None
+    assert acquisition_midpoint({}, 10, 2.0) is None
+    assert times_follow_series([(1, 10.0), (2, 20.0), (2, 20.0), (3, 30.0)])
+    assert not times_follow_series([(1, 10.0), (2, 5.0)])
+    assert not times_follow_series([(1, 10.0), (2, None)])
+
+
+def test_ingest_uses_acquisition_times(tmp_path):
+    """With acquisition times, the lone blip's partner tag goes to the run nearest in time:
+    here the run before it (a pause came after the blip); B0FieldSource likewise."""
+    from dofmricnap.bids import build_session
+    from test_bids import EPI, _epi, _series, _table
+
+    root = tmp_path / "conv"
+    conv = []
+    for sn, kind, t in ((1, "bold", "10:00:00"), (2, "blip", "10:01:00"), (3, "bold", "10:10:00")):
+        meta = {**EPI, "SeriesNumber": sn, "PhaseEncodingDirection": "j" if kind == "bold" else "j-",
+                "SeriesDescription": "Run_task_PA" if kind == "bold" else "BlipReverse_AP",
+                "AcquisitionTime": t}
+        conv.append(_series(root, f"{sn}-{kind}", _epi(24 if kind == "bold" else 5, 0, sn), meta))
+    build_session(conv, tmp_path / "bids", "01", "01")
+    ses = tmp_path / "bids" / "sub-01" / "ses-01"
+    side = {n: json.loads((ses / r["bids_name"].replace(".nii.gz", ".json")).read_text())
+            for n, r in _table(ses).items()}
+    assert side[1].get("B0FieldIdentifier") == side[2]["B0FieldIdentifier"]
+    assert "B0FieldIdentifier" not in side[3]
+
+
 def test_ingest_tags_the_run_after_a_scan_between_two(tmp_path):
     """A lone blip exactly between two runs: ingest's B0FieldIdentifier goes to the run after it,
     the run the plan pairs it with (sdc_fields nearest)."""

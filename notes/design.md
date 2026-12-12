@@ -201,8 +201,9 @@ per task in SeriesNumber order. Field-map EPIs get `IntendedFor` (all BOLD runs 
 along their axis) and `B0FieldIdentifier` (`ses<label>pepolarNN`, unique within the subject);
 opposite-polarity neighbours on one grid form one group. A lone reverse scan's group also tags
 the nearest opposite-polarity BOLD run with its identifier (that run contributes to the
-estimate; of two equally near runs the one after the scan, as section 10 pairs them); every BOLD
-run gets `B0FieldSource` = the nearest group that can be estimated for it.
+estimate); every BOLD run gets `B0FieldSource` = the nearest group that can be estimated for it.
+Nearest in time, as section 10 decides it (acquisition times, else series numbers; of two
+equally near runs the one after the scan).
 Every decision, including "skipped: localizer", is written to `sub-X_ses-Y_conversion.tsv`
 beside `scans.tsv`.
 
@@ -407,9 +408,13 @@ another part of the session would mix two head positions in one TOPUP (found in 
 it is used alone (reverse scheme) if it is on the BOLD grid with the BOLD's contrast. Each run goes
 to the scan named by its sidecar's B0FieldSource (a string or a list; matched against the scan's
 own identifier; dofmricnap's ingest sets it to the nearest scan), else among the scans whose
-IntendedFor lists it when that singles some out, else among all, to the nearest in acquisition
-order (series numbers of the opposite-polarity scans, which must then be known; a tie goes to the
-earlier scan). A scan no run is nearest to is not used. The reference run's group is the
+IntendedFor lists it when that singles some out, else among all, to the nearest in time: the
+middles of the run and of the opposite-polarity scan, from the sidecars' AcquisitionTime (+ half
+the scan's duration) when every one has it and the times follow the series numbers, else the
+series numbers themselves (which must then be known); a tie goes to the earlier scan. Times
+matter: on the first session with three scans a pause came right after the middle scan, so by
+series numbers (a tie) its partner would have been the run after the pause, by time the run just
+before it. A scan no run is nearest to is not used. The reference run's group is the
 session's. Labels are the identifiers, made unique (fmapNN where missing or taken).
 
 The chain for volume i of a run in group g, extending section 2 (A_g, B_g, W_g as A, B, W_k but
@@ -421,9 +426,10 @@ P_i = B_g A_g F^-1 M_i          (premat; F^-1 from pe_correction, fitted against
 Q_g = L_g (B_g A_g)^-1          (postmat)
 ```
 
-- R_g: the motion reference procedure applied to the group's run nearest the scan (on a tie the
-  run after it: TOPUP pairs the scan with this image and assumes one field in both, so they should
-  share a head pose; a scan acquired after a break measures the field of the runs after it).
+- R_g: the motion reference procedure applied to the group's run nearest in time to the scan
+  (TOPUP pairs the scan with this image and assumes one field in both, so they should share a head
+  pose; with series numbers only, a tie goes to the run after the scan, on the guess that a scan
+  acquired after a break measures the field of the runs after it).
 - M_i: FLIRT of every volume to R_g -- images that carry the same distortion (the HCP reasoning of
   section 2, now within the group).
 - L_g: 6-dof FLIRT (`group_link_cost`, normcorr) of the group's undistorted reference to the

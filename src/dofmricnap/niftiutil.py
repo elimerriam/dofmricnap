@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import nibabel as nib
 import numpy as np
 
 __all__ = [
+    "acquisition_midpoint",
+    "times_follow_series",
     "ImageInfo",
     "image_info",
     "pe_axis_sign",
@@ -195,3 +198,24 @@ def mean_image(paths: list[str | os.PathLike], out_path: str | os.PathLike) -> s
     out.header["scl_inter"] = 0.0
     nib.save(out, str(out_path))
     return str(Path(out_path).resolve())
+
+
+def acquisition_midpoint(meta: dict, n_vols: int, tr: float | None) -> float | None:
+    """Seconds since midnight of the middle of a scan: the sidecar's AcquisitionTime (the first
+    volume, as dcm2niix writes it) plus half of n_vols x TR; None without an AcquisitionTime."""
+    t = meta.get("AcquisitionTime") if isinstance(meta, dict) else None
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)\s*", t) if isinstance(t, str) else None
+    if not m:
+        return None
+    start = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return start + (int(n_vols) * float(tr) / 2.0 if tr else 0.0)
+
+
+def times_follow_series(items: list) -> bool:
+    """Whether (series number, midpoint seconds) pairs can order scans in time: every time known
+    and increasing with the series number (a session past midnight, or a missing time, falls
+    back to the series numbers)."""
+    if not items or any(t is None or sn is None for sn, t in items):
+        return False
+    seq = sorted(items, key=lambda x: x[0])
+    return all(a[1] < b[1] for a, b in zip(seq, seq[1:]) if a[0] != b[0])

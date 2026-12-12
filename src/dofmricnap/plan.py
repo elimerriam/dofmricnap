@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .niftiutil import image_info, pe_world_vector, same_grid
+from .niftiutil import acquisition_midpoint, image_info, pe_world_vector, same_grid, times_follow_series
 
 __all__ = ["PlanError", "PreprocConfig", "plan_session", "readout_time", "PLAN_KEYS", "INTERPOLATIONS",
            "MOTION_CORRECTIONS", "SDC_FIELDS"]
@@ -182,6 +182,7 @@ def _entry(path: Path) -> dict:
         "intended_for": meta.get("IntendedFor") or [],
         "b0_identifier": meta.get("B0FieldIdentifier"),
         "_b0_source": meta.get("B0FieldSource"),          # read by the field groups only
+        "_t_mid": acquisition_midpoint(meta, info.n_vols, tr),     # field groups: time order
         "_info": info,
     }
 
@@ -436,8 +437,9 @@ def _field_groups(fmaps: list, bolds: list, ref: dict, v_ref, cfg: PreprocConfig
     """sdc_fields 'nearest': one TOPUP field per usable field-map scan of the opposite polarity,
     and every BOLD run assigned to one of them -- the scan its sidecar's B0FieldSource names,
     else among the scans whose IntendedFor lists it (when that singles some out), else among
-    all, the nearest in acquisition order (series numbers, from the scan of opposite polarity;
-    a tie goes to the earlier scan).
+    all, the nearest in time: the middles of the run and of the scan of opposite polarity, from
+    the sidecars' AcquisitionTime when every one has it (and the times follow the series
+    numbers), else by series numbers; a tie goes to the earlier scan.
 
     A scan is paired (pair scheme) only with a same-polarity scan of its grid and contrast that
     belongs to it: the same B0FieldIdentifier when both have one, else no BOLD run acquired in
@@ -446,8 +448,10 @@ def _field_groups(fmaps: list, bolds: list, ref: dict, v_ref, cfg: PreprocConfig
     the session would mix two head positions in one TOPUP.)
 
     The reference run's group is the session's: its field is made with the motion reference
-    itself, as the single field is. Every other group's reference is its run nearest to the
-    scan, on a tie the one after it (TOPUP pairs the scan with that run's reference image).
+    itself, as the single field is. Every other group's reference is its run nearest in time to
+    the scan (TOPUP pairs the scan with that run's reference image, the mean of the run's middle
+    volumes, so they should share a head position); by series numbers a tie goes to the run
+    after the scan.
 
     Returns the groups (in acquisition order of their scans) and each run's group index."""
     same, opposite = [], []
@@ -507,7 +511,14 @@ def _field_groups(fmaps: list, bolds: list, ref: dict, v_ref, cfg: PreprocConfig
     def scans(src):
         return [x for x in (src["opposite"], src["same"]) if x is not None]
 
+    # nearest in time: by the scans' acquisition times (middle of each scan) when the sidecars
+    # have them and they follow the series numbers, else by series numbers
+    by_time = times_follow_series([(e["series_number"], e["_t_mid"])
+                                   for e in bolds + [src["opposite"] for src in sources]])
+
     def dist(src, r):
+        if by_time:
+            return abs(r["_t_mid"] - src["opposite"]["_t_mid"])
         return _distance(src["opposite"], r)
 
     def source_ids(src) -> set:
@@ -560,8 +571,8 @@ def _field_groups(fmaps: list, bolds: list, ref: dict, v_ref, cfg: PreprocConfig
                                 "is on its grid with its contrast, so TOPUP cannot pair it with a "
                                 "BOLD reference (sdc_fields one uses a single field instead)")
             # TOPUP pairs the scan with this run's reference image, so it should share the scan's
-            # head pose: the nearest run, and on a tie the one after the scan (a scan acquired
-            # after a break measures the field for the runs that follow it)
+            # head pose: the run nearest in time (dist), and on a tie -- with series numbers only --
+            # the one after the scan (a scan acquired after a break measures the field after it)
             gref = min(eligible, key=lambda r: (dist(src, r), -(r["series_number"] or 0), r["name"]))
         label = _alnum(min(source_ids(src))) if source_ids(src) else ""
         fallback = n + 1
@@ -592,6 +603,7 @@ def _field_groups(fmaps: list, bolds: list, ref: dict, v_ref, cfg: PreprocConfig
         "reference": _public(gref),
         "runs": [r["name"] for r in members],
         "assigned_by": {r["name"]: rule for r, a, rule in zip(bolds, assigned, rules) if a == k},
+        "nearest_by": "acquisition time" if by_time else "series number",
         "session": k == session_k,
     } for k, src, gref, members, label in picked]
     index = {k: n for n, (k, *_rest) in enumerate(picked)}
